@@ -24,8 +24,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned so a new Rust release's clippy lints cannot fail unrelated PRs;
+      # bump deliberately and fix the new lints in the same change.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -45,6 +48,11 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     continue-on-error: true
+    # audit-check reports through a check run and opens issues for advisories.
+    permissions:
+      contents: read
+      checks: write
+      issues: write
     steps:
       - uses: actions/checkout@v4
         with:
