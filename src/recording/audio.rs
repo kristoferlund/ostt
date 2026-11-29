@@ -277,7 +277,7 @@ impl AudioRecorder {
             }
             2 => {
                 // Stereo: average pairs of samples
-                for chunk in data.chunks_exact(2) {
+                for chunk in data.as_chunks::<2>().0 {
                     let left = i16::from_sample(chunk[0]) as i32;
                     let right = i16::from_sample(chunk[1]) as i32;
                     let mono = ((left + right) / 2) as i16;
