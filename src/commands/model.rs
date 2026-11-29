@@ -140,10 +140,24 @@ pub async fn handle_model_list(
     Ok(())
 }
 
-pub fn handle_model_current() -> anyhow::Result<()> {
-    match crate::config::get_selected_model_entry()? {
-        Some(selected) => println!("{}/{}", selected.provider_id, selected.model_id),
-        None => println!("No model selected."),
+pub fn handle_model_current(json: bool) -> anyhow::Result<()> {
+    let Some(selected) = crate::config::get_selected_model_entry()? else {
+        anyhow::bail!("No model selected. Run 'ostt model' to choose one.");
+    };
+    let full = format!("{}/{}", selected.provider_id, selected.model_id);
+    if json {
+        let local = TranscriptionProvider::is_local_id(&selected.provider_id);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "model": full,
+                "provider": selected.provider_id,
+                "model_id": selected.model_id,
+                "local": local,
+            }))?
+        );
+    } else {
+        println!("{full}");
     }
     Ok(())
 }
@@ -533,5 +547,15 @@ mod tests {
 
         assert_eq!(parsed.provider_id.as_deref(), Some("whisper"));
         assert_eq!(parsed.model_id, "turbo");
+    }
+
+    #[test]
+    fn model_current_returns_error_when_no_model_is_selected() {
+        with_isolated_dirs(|_| {
+            let err = handle_model_current(false).expect_err("unset model must exit non-zero");
+            assert!(err.to_string().contains("No model selected"));
+            let err_json = handle_model_current(true).expect_err("unset model json must fail");
+            assert!(err_json.to_string().contains("No model selected"));
+        });
     }
 }

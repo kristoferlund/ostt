@@ -1,4 +1,4 @@
-use crate::clipboard::{read_clipboard, set_clipboard};
+use crate::clipboard::{read_clipboard_text, restore_clipboard, set_clipboard};
 use crate::config::PasteConfig;
 use anyhow::Context;
 use std::io::{Read, Write};
@@ -9,6 +9,8 @@ use std::time::Duration;
 #[cfg(any(target_os = "macos", test))]
 const MACOS_ACCESSIBILITY_REMEDIATION: &str = "Grant accessibility permissions to your terminal app or OSTT launcher in System Settings > Privacy & Security > Accessibility.";
 const POPUP_TITLE: &str = "ostt";
+#[cfg(not(target_os = "macos"))]
+const POPUP_CLASS: &str = "ostt-popup";
 
 #[cfg(target_os = "macos")]
 const MACOS_POPUP_APPS: &[&str] = &["Ghostty", "kitty", "Alacritty"];
@@ -28,15 +30,23 @@ pub(crate) fn wait_for_focus_after_popup(config: &PasteConfig) {
         if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok() {
             let deadline = Instant::now() + Duration::from_millis(config.post_popup_delay_ms);
             while Instant::now() < deadline {
-                match active_hyprland_window_title() {
-                    Some(title) if title == POPUP_TITLE => {
+                match active_hyprland_window() {
+                    Some(window) if window.is_popup() => {
                         thread::sleep(Duration::from_millis(25));
                     }
-                    Some(title) => {
-                        tracing::debug!("Paste mode: focus returned to window title '{title}'");
+                    Some(window) => {
+                        tracing::debug!(
+                            "Paste mode: focus returned to Hyprland window class '{}'",
+                            window.class
+                        );
                         return;
                     }
-                    None => break,
+                    // Transient unfocused state while the popup is closing:
+                    // keep polling until the target window gains focus or the
+                    // deadline expires rather than pasting into the void.
+                    None => {
+                        thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
 
@@ -60,6 +70,12 @@ fn wait_for_macos_focus_after_popup(config: &PasteConfig) -> bool {
         let Some((app_name, window_title)) = active_macos_app_window() else {
             return false;
         };
+
+        // If Accessibility permission is missing, `front window` throws and
+        // `window_title` is empty while the popup terminal is still frontmost.
+        if window_title.is_empty() && is_macos_popup_app(&app_name) {
+            return false;
+        }
 
         if !is_macos_popup_window(&app_name, &window_title) {
             tracing::debug!(
@@ -105,11 +121,21 @@ end tell
 }
 
 #[cfg(target_os = "macos")]
-fn is_macos_popup_window(app_name: &str, window_title: &str) -> bool {
+fn is_macos_popup_app(app_name: &str) -> bool {
     MACOS_POPUP_APPS
         .iter()
         .any(|popup_app| app_name.eq_ignore_ascii_case(popup_app))
-        && window_title == POPUP_TITLE
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_popup_window(app_name: &str, window_title: &str) -> bool {
+    is_macos_popup_app(app_name) && window_title == POPUP_TITLE
+}
+
+/// Handles `ostt paste`: reads text from stdin and pastes it using `[output.paste]`.
+pub(crate) fn handle_paste_command(config: &PasteConfig) -> anyhow::Result<()> {
+    let text = read_helper_input()?;
+    paste_text(&text, config)
 }
 
 pub(crate) fn paste_text(text: &str, config: &PasteConfig) -> anyhow::Result<()> {
@@ -123,7 +149,7 @@ pub(crate) fn paste_text(text: &str, config: &PasteConfig) -> anyhow::Result<()>
     paste_text_with_handlers(
         text,
         config,
-        read_clipboard,
+        read_clipboard_text,
         set_clipboard,
         send_paste_key,
         |previous| restore_clipboard_later(previous, config.restore_delay_ms),
@@ -141,14 +167,14 @@ fn paste_text_with_handlers<R, S, K, D>(
     restore_later: D,
 ) -> anyhow::Result<()>
 where
-    R: FnMut() -> anyhow::Result<String>,
+    R: FnMut() -> anyhow::Result<Option<String>>,
     S: FnMut(&str) -> anyhow::Result<()>,
     K: FnMut(&str) -> anyhow::Result<()>,
     D: FnOnce(String),
 {
     let previous_clipboard = if config.restore_clipboard {
         match read_clipboard() {
-            Ok(value) => Some(value),
+            Ok(value) => value,
             Err(err) => {
                 tracing::warn!("Failed to read clipboard before paste: {err}");
                 None
@@ -187,7 +213,7 @@ fn restore_clipboard_later(previous: String, delay_ms: u64) {
 
 fn restore_clipboard_after(previous: &str, delay_ms: u64) {
     thread::sleep(Duration::from_millis(delay_ms));
-    if let Err(err) = set_clipboard(previous) {
+    if let Err(err) = restore_clipboard(previous) {
         tracing::warn!("Failed to restore clipboard after paste: {err}");
     }
 }
@@ -334,20 +360,36 @@ fn read_helper_input() -> anyhow::Result<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn log_active_window(label: &str) {
-    if let Ok(output) = Command::new("hyprctl")
-        .args(["activewindow", "-j"])
-        .output()
-    {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            tracing::debug!("Paste mode: active window {label}: {}", text.trim());
-        }
+struct HyprlandWindow {
+    title: String,
+    class: String,
+    initial_class: String,
+    address: String,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl HyprlandWindow {
+    fn is_popup(&self) -> bool {
+        self.title == POPUP_TITLE || self.class == POPUP_CLASS || self.initial_class == POPUP_CLASS
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn active_hyprland_window_title() -> Option<String> {
+fn log_active_window(label: &str) {
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_err() {
+        return;
+    }
+    if let Some(window) = active_hyprland_window() {
+        tracing::debug!(
+            "Paste mode: active window {label}: class='{}', address='{}'",
+            window.class,
+            window.address
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn active_hyprland_window() -> Option<HyprlandWindow> {
     let output = Command::new("hyprctl")
         .args(["activewindow", "-j"])
         .output()
@@ -357,10 +399,32 @@ fn active_hyprland_window_title() -> Option<String> {
     }
 
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    value
+    let address = value
+        .get("address")
+        .and_then(serde_json::Value::as_str)
+        .filter(|addr| !addr.is_empty())?
+        .to_string();
+    let title = value
         .get("title")
         .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+        .unwrap_or_default()
+        .to_string();
+    let class = value
+        .get("class")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let initial_class = value
+        .get("initialClass")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    Some(HyprlandWindow {
+        title,
+        class,
+        initial_class,
+        address,
+    })
 }
 
 fn send_paste_key(paste_key: &str) -> anyhow::Result<()> {
@@ -390,11 +454,12 @@ fn send_macos_key(paste_key: &str) -> anyhow::Result<()> {
         });
     }
 
+    let escaped_key = key.replace('\\', "\\\\").replace('"', "\\\"");
     let script = if using_parts.is_empty() {
-        format!("tell application \"System Events\" to keystroke \"{key}\"")
+        format!("tell application \"System Events\" to keystroke \"{escaped_key}\"")
     } else {
         format!(
-            "tell application \"System Events\" to keystroke \"{key}\" using {{{}}}",
+            "tell application \"System Events\" to keystroke \"{escaped_key}\" using {{{}}}",
             using_parts.join(", ")
         )
     };
@@ -404,18 +469,35 @@ fn send_macos_key(paste_key: &str) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn send_linux_key(paste_key: &str) -> anyhow::Result<()> {
+    let mut errors = Vec::new();
     if std::env::var("WAYLAND_DISPLAY").is_ok() {
         match send_wtype_key(paste_key) {
             Ok(()) => return Ok(()),
-            Err(err) => tracing::debug!("Paste mode: wtype failed: {err}"),
+            Err(err) => {
+                tracing::debug!("Paste mode: wtype failed: {err}");
+                errors.push(format!("wtype: {err}"));
+            }
         }
         match send_ydotool_key(paste_key) {
             Ok(()) => return Ok(()),
-            Err(err) => tracing::debug!("Paste mode: ydotool failed: {err}"),
+            Err(err) => {
+                tracing::debug!("Paste mode: ydotool failed: {err}");
+                errors.push(format!("ydotool: {err}"));
+            }
+        }
+        if std::env::var("DISPLAY").is_err() {
+            anyhow::bail!("{}", errors.join("; "));
         }
     }
 
-    send_xdotool_key(paste_key)
+    send_xdotool_key(paste_key).map_err(|err| {
+        if errors.is_empty() {
+            err
+        } else {
+            errors.push(format!("xdotool: {err}"));
+            anyhow::anyhow!("{}", errors.join("; "))
+        }
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -442,17 +524,92 @@ fn send_wtype_key(paste_key: &str) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn send_ydotool_key(paste_key: &str) -> anyhow::Result<()> {
+    let args = ydotool_key_args(paste_key)?;
+    tracing::debug!("Paste mode: running ydotool {:?}", args);
+    run_status(Command::new("ydotool").args(args), "ydotool")
+}
+
+/// Builds Linux `ydotool >= 1.0` arguments using numeric evdev keycode pairs
+/// (`<keycode>:1` press, `<keycode>:0` release). Symbolic names like `ctrl+v`
+/// are silently dropped or rejected on Wayland/Mutter.
+#[cfg(any(not(target_os = "macos"), test))]
+fn ydotool_key_args(paste_key: &str) -> anyhow::Result<Vec<String>> {
     let (modifiers, key) = parse_paste_key(paste_key)?;
-    let mut parts: Vec<String> = modifiers
+    let mod_codes: Vec<u16> = modifiers
         .iter()
-        .map(|modifier| xdotool_modifier(modifier).map(str::to_string))
+        .map(|modifier| evdev_modifier_keycode(modifier))
         .collect::<anyhow::Result<_>>()?;
-    parts.push(linux_key_name(&key));
-    tracing::debug!("Paste mode: running ydotool key {}", parts.join("+"));
-    run_status(
-        Command::new("ydotool").args(["key", &parts.join("+")]),
-        "ydotool",
-    )
+    let key_code = evdev_key_keycode(&key)?;
+
+    let mut args = vec!["key".to_string()];
+    for code in &mod_codes {
+        args.push(format!("{code}:1"));
+    }
+    args.push(format!("{key_code}:1"));
+    args.push(format!("{key_code}:0"));
+    for code in mod_codes.iter().rev() {
+        args.push(format!("{code}:0"));
+    }
+    Ok(args)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn evdev_modifier_keycode(modifier: &str) -> anyhow::Result<u16> {
+    match modifier {
+        "ctrl" => Ok(29),           // KEY_LEFTCTRL
+        "shift" => Ok(42),          // KEY_LEFTSHIFT
+        "alt" => Ok(56),            // KEY_LEFTALT
+        "super" | "cmd" => Ok(125), // KEY_LEFTMETA
+        _ => anyhow::bail!("Unsupported paste_key modifier '{modifier}'"),
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn evdev_key_keycode(key: &str) -> anyhow::Result<u16> {
+    // Standard Linux input-event-codes.h keycodes.
+    match key {
+        "1" => Ok(2),
+        "2" => Ok(3),
+        "3" => Ok(4),
+        "4" => Ok(5),
+        "5" => Ok(6),
+        "6" => Ok(7),
+        "7" => Ok(8),
+        "8" => Ok(9),
+        "9" => Ok(10),
+        "0" => Ok(11),
+        "tab" => Ok(15),
+        "q" => Ok(16),
+        "w" => Ok(17),
+        "e" => Ok(18),
+        "r" => Ok(19),
+        "t" => Ok(20),
+        "y" => Ok(21),
+        "u" => Ok(22),
+        "i" => Ok(23),
+        "o" => Ok(24),
+        "p" => Ok(25),
+        "return" | "enter" => Ok(28),
+        "a" => Ok(30),
+        "s" => Ok(31),
+        "d" => Ok(32),
+        "f" => Ok(33),
+        "g" => Ok(34),
+        "h" => Ok(35),
+        "j" => Ok(36),
+        "k" => Ok(37),
+        "l" => Ok(38),
+        "z" => Ok(44),
+        "x" => Ok(45),
+        "c" => Ok(46),
+        "v" => Ok(47),
+        "b" => Ok(48),
+        "n" => Ok(49),
+        "m" => Ok(50),
+        "space" => Ok(57),
+        "insert" => Ok(110),
+        _ => anyhow::bail!("Unsupported ydotool paste_key '{key}'"),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -480,10 +637,14 @@ fn parse_paste_key(paste_key: &str) -> anyhow::Result<(Vec<String>, String)> {
     if parts.len() < 2 {
         anyhow::bail!("paste_key must be a key combination like 'ctrl+v'");
     }
-    Ok((
-        parts[..parts.len() - 1].to_vec(),
-        parts[parts.len() - 1].clone(),
-    ))
+    let key = parts[parts.len() - 1].clone();
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        anyhow::bail!("Unsupported paste_key key '{key}'");
+    }
+    Ok((parts[..parts.len() - 1].to_vec(), key))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -548,7 +709,7 @@ mod tests {
         let err = paste_text_with_handlers(
             "new text",
             &config,
-            || Ok("old text".to_string()),
+            || Ok(Some("old text".to_string())),
             |value| {
                 clipboard_writes.borrow_mut().push(value.to_string());
                 Ok(())
@@ -577,7 +738,7 @@ mod tests {
         paste_text_with_handlers(
             "new text",
             &config,
-            || Ok("old text".to_string()),
+            || Ok(Some("old text".to_string())),
             |value| {
                 clipboard_writes.borrow_mut().push(value.to_string());
                 Ok(())
@@ -589,6 +750,46 @@ mod tests {
 
         assert_eq!(clipboard_writes.into_inner(), vec!["new text"]);
         assert_eq!(restored.into_inner().as_deref(), Some("old text"));
+    }
+
+    #[test]
+    fn paste_skips_restore_when_previous_clipboard_was_not_text() {
+        let config = PasteConfig {
+            restore_clipboard: true,
+            ..PasteConfig::default()
+        };
+
+        paste_text_with_handlers(
+            "new text",
+            &config,
+            || Ok(None),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| panic!("non-text clipboard must not be overwritten with lossy text"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ydotool_key_args_emit_evdev_press_and_release_pairs() {
+        assert_eq!(
+            ydotool_key_args("ctrl+v").unwrap(),
+            vec!["key", "29:1", "47:1", "47:0", "29:0"]
+        );
+        assert_eq!(
+            ydotool_key_args("shift+insert").unwrap(),
+            vec!["key", "42:1", "110:1", "110:0", "42:0"]
+        );
+        assert_eq!(
+            ydotool_key_args("ctrl+shift+v").unwrap(),
+            vec!["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
+        );
+    }
+
+    #[test]
+    fn parse_paste_key_rejects_injection_characters() {
+        assert!(parse_paste_key("cmd+\"; do shell script").is_err());
+        assert!(parse_paste_key("ctrl+v").is_ok());
     }
 
     #[test]

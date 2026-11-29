@@ -304,6 +304,8 @@ fn build_terminal_args_for_platform(
                 binary.to_string(),
                 "--class".to_string(),
                 "ostt-popup".to_string(),
+                "--title".to_string(),
+                "ostt".to_string(),
             ];
             args.extend(["-e".to_string(), ostt_bin.to_string()]);
             args.extend(ostt_args.iter().cloned());
@@ -314,6 +316,8 @@ fn build_terminal_args_for_platform(
                 binary.to_string(),
                 "--app-id".to_string(),
                 "ostt-popup".to_string(),
+                "--title".to_string(),
+                "ostt".to_string(),
                 format!("--window-size-chars={}x{}", config.width, config.height),
             ];
             args.push(ostt_bin.to_string());
@@ -323,6 +327,8 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::Konsole => {
             let mut args = vec![
                 binary.to_string(),
+                "-p".to_string(),
+                "tabtitle=ostt".to_string(),
                 "-p".to_string(),
                 format!("TerminalColumns={}", config.width),
                 "-p".to_string(),
@@ -336,6 +342,7 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::GnomeTerminal => {
             let mut args = vec![
                 binary.to_string(),
+                "--title=ostt".to_string(),
                 format!(
                     "--geometry={}x{}+{}+{}",
                     config.width, config.height, config.x, config.y
@@ -349,6 +356,7 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::Xfce4Terminal => {
             let mut args = vec![
                 binary.to_string(),
+                "--title=ostt".to_string(),
                 format!("--geometry={}x{}", config.width, config.height),
                 "-e".to_string(),
             ];
@@ -506,6 +514,38 @@ mod tests {
         assert!(args
             .last()
             .is_some_and(|arg| arg.contains("exec env OSTT_POPUP=1 'ostt' '-c'")));
+    }
+
+    /// The Ghostty wrapper must actually start ostt: checking the command's
+    /// text let `exec env NAME=VALUE -- ostt` through, which runs `--`.
+    #[cfg(unix)]
+    #[test]
+    fn ghostty_shell_wrapper_runs_ostt_with_the_popup_env() {
+        let home = tempfile::tempdir().unwrap();
+        let args = build_terminal_args_for_platform(
+            LaunchPlatform::Other,
+            TerminalEmulator::Ghostty,
+            "/usr/bin/ghostty",
+            &PopupConfig::default(),
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "printf 'popup=%s args=%s' \"$OSTT_POPUP\" \"$0\"".to_string(),
+                "it's".to_string(),
+            ],
+        );
+
+        let output = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .env("HOME", home.path())
+            .env("TERM", "dumb")
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.ends_with("popup=1 args=it's"), "{stdout:?}");
     }
 
     #[test]
