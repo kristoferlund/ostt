@@ -257,34 +257,6 @@ pub fn validate_custom_model_registration(entry: &RegistryEntry) -> anyhow::Resu
     check_filename_collision(entry, &load_state())
 }
 
-pub fn validate_downloaded_model(entry: &RegistryEntry) -> anyhow::Result<()> {
-    let path = model_destination(entry);
-    fs::metadata(&path).map_err(|error| {
-        anyhow::anyhow!(
-            "download completed but model file is missing at {}: {error}",
-            path.display()
-        )
-    })?;
-
-    if let Some(expected_sha256) = entry.sha256.as_deref().filter(|sha| !sha.is_empty()) {
-        // Streamed: models are hundreds of MB to several GB.
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut fs::File::open(&path)?, &mut hasher)?;
-        let actual_sha256 = format!("{:x}", hasher.finalize());
-        if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
-            let _ = fs::remove_file(&path);
-            anyhow::bail!(
-                "downloaded model checksum mismatch for {}: expected {}, got {}",
-                entry.id,
-                expected_sha256,
-                actual_sha256
-            );
-        }
-    }
-
-    Ok(())
-}
-
 pub fn is_safe_model_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('.')
@@ -409,24 +381,10 @@ async fn fetch_registry_from_url(url: &str) -> anyhow::Result<Vec<RegistryEntry>
         .collect())
 }
 
+/// Downloads `url` to `dest_path` through a temporary file, which replaces
+/// `dest_path` only once the download is complete and, when `expected_sha256`
+/// is given, matches it. A checksum mismatch leaves nothing behind.
 pub async fn download_model(
-    url: &str,
-    dest_path: &Path,
-    progress: Option<DownloadProgressCallback>,
-) -> anyhow::Result<()> {
-    download_model_with_handle(url, dest_path, progress, None).await
-}
-
-pub async fn download_model_with_handle(
-    url: &str,
-    dest_path: &Path,
-    progress: Option<DownloadProgressCallback>,
-    handle: Option<DownloadHandle>,
-) -> anyhow::Result<()> {
-    download_model_verified(url, dest_path, None, progress, handle).await
-}
-
-pub async fn download_model_verified(
     url: &str,
     dest_path: &Path,
     expected_sha256: Option<&str>,
@@ -1469,13 +1427,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_model_verified_never_installs_file_on_checksum_mismatch() {
+    async fn download_model_never_installs_file_on_checksum_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("turbo.bin");
         let url = serve_once("200 OK", "application/octet-stream", b"tampered".to_vec());
         let wrong_sha = format!("{:x}", Sha256::digest(b"expected"));
 
-        let err = download_model_verified(&url, &dest, Some(&wrong_sha), None, None)
+        let err = download_model(&url, &dest, Some(&wrong_sha), None, None)
             .await
             .expect_err("mismatched checksum must fail");
         assert!(err.to_string().contains("checksum mismatch"));
@@ -1596,12 +1554,14 @@ mod tests {
         download_model(
             &url,
             &dest_path,
+            Some(&format!("{:x}", Sha256::digest(&body))),
             Some(Box::new(move |downloaded, total, speed| {
                 callback_events
                     .lock()
                     .expect("progress lock")
                     .push((downloaded, total, speed));
             })),
+            None,
         )
         .await
         .expect("download model");
@@ -1672,37 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_downloaded_model_uses_sha256_when_available() {
-        with_isolated_data_dir(|_| {
-            let mut entry = registry_entry("custom");
-            entry.sha256 = Some(format!("{:x}", Sha256::digest(b"model bytes")));
-            fs::create_dir_all(model_files_dir()).expect("create files dir");
-            fs::write(model_destination(&entry), b"model bytes").expect("write model file");
-
-            validate_downloaded_model(&entry).expect("validate checksum");
-        });
-    }
-
-    #[test]
-    fn validate_downloaded_model_rejects_a_corrupted_download() {
-        // Registry models carry a checksum so a truncated or tampered file is
-        // never loaded into the native engine.
-        with_isolated_data_dir(|_| {
-            let mut entry = registry_entry("custom");
-            entry.sha256 = Some(format!("{:x}", Sha256::digest(b"model bytes")));
-            fs::create_dir_all(model_files_dir()).expect("create files dir");
-            fs::write(model_destination(&entry), b"model bytez").expect("write model file");
-
-            let error = validate_downloaded_model(&entry).expect_err("corrupted file");
-            assert!(error.to_string().contains("checksum mismatch"));
-            assert!(
-                !model_destination(&entry).exists(),
-                "corrupted download must be removed"
-            );
-        });
-    }
-
-    #[test]
     fn downloaded_parakeet_models_stay_selectable_offline_from_the_registry_cache() {
         // Non-Whisper selection must confirm the provider from a registry entry;
         // without the cached registry, an offline user could not reselect it.
@@ -1759,17 +1688,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn validate_downloaded_model_passes_without_sha256() {
-        with_isolated_data_dir(|_| {
-            let entry = registry_entry("custom"); // no sha256
-            fs::create_dir_all(model_files_dir()).expect("create files dir");
-            fs::write(model_destination(&entry), b"any bytes").expect("write model file");
-
-            validate_downloaded_model(&entry).expect("should pass without checksum");
-        });
-    }
-
     // The guard serializes HOME/XDG mutation with the sync tests for the whole test.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -1793,10 +1711,10 @@ mod tests {
         config::save_selected_model("whisper", "active").expect("save selected model");
         let dest_path = model_files_dir().join("turbo.bin");
 
-        download_model(&first_url, &dest_path, None)
+        download_model(&first_url, &dest_path, None, None, None)
             .await
             .expect("download first model");
-        download_model(&second_url, &dest_path, None)
+        download_model(&second_url, &dest_path, None, None, None)
             .await
             .expect("replace model");
 
@@ -2000,7 +1918,7 @@ mod tests {
             let task = tokio::spawn({
                 let dest_path = dest_path.clone();
                 let handle = handle.clone();
-                async move { download_model_with_handle(&url, &dest_path, None, Some(handle)).await }
+                async move { download_model(&url, &dest_path, None, None, Some(handle)).await }
             });
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
@@ -2034,9 +1952,10 @@ mod tests {
         let handle = DownloadHandle::new();
         let callback_handle = handle.clone();
 
-        let error = download_model_with_handle(
+        let error = download_model(
             &url,
             &dest_path,
+            None,
             Some(Box::new(move |_, _, _| callback_handle.cancel())),
             Some(handle),
         )

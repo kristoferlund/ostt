@@ -6,12 +6,12 @@
 
 use crate::config::agents::{check_file_name, AgentFormat, AgentSpec};
 use crate::config::InputRole;
+use crate::process::group::{end_by, ChildGroup, EndSignals};
 use crate::process::input::ResolvedMessage;
 use anyhow::{bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -85,25 +85,11 @@ fn build_stdin_content_with_tag(system_prompt: &str, user_prompt: &str, tag: &st
 /// and falls back to a tag absent from `user_prompt` when the transcript itself
 /// contains `</text` so untrusted text cannot close the data block early.
 fn select_text_tag(user_prompt: &str) -> String {
-    if !user_prompt.to_ascii_lowercase().contains("</text") {
-        return "text".to_string();
-    }
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-        ^ u128::from(std::process::id());
-    let mut counter = 0u64;
-    loop {
-        let candidate = format!("text_{:016x}", (seed as u64).wrapping_add(counter));
-        if !user_prompt
-            .to_ascii_lowercase()
-            .contains(&format!("</{candidate}"))
-        {
-            return candidate;
-        }
-        counter = counter.wrapping_add(1);
-    }
+    let lowered = user_prompt.to_ascii_lowercase();
+    std::iter::once("text".to_string())
+        .chain((1..).map(|n| format!("text_{n}")))
+        .find(|tag| !lowered.contains(&format!("</{tag}")))
+        .expect("the text does not contain every tag")
 }
 
 /// Linux limits one argument to 128 KiB; a prompt passed as an argument must
@@ -287,127 +273,6 @@ impl Default for RunOptions<'_> {
     }
 }
 
-/// The agent's process group. Agents such as Gemini CLI do their work in a
-/// child process, which killing the agent alone would leave running with
-/// the prompt, so the whole group is killed unless the agent has exited.
-struct AgentGroup(Option<libc::pid_t>);
-
-impl AgentGroup {
-    fn of(child: &tokio::process::Child) -> Self {
-        // A child started with `process_group(0)` leads a group of its own pid.
-        Self(child.id().and_then(|id| libc::pid_t::try_from(id).ok()))
-    }
-
-    /// Kills the group. Its id is not reused while any process in it lives,
-    /// and the agent has not exited normally yet.
-    fn kill(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: killpg only sends a signal.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
-    }
-
-    /// The agent exited; what it left running is no longer ours to kill.
-    fn exited(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for AgentGroup {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-/// Signals that end ostt, which the agent's own process group does not
-/// receive when they are sent to ostt's.
-const END_SIGNALS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-
-/// True between agent runs. Once signal-hook handles a signal, its handler
-/// stays installed for good, so between runs the handler carries out the
-/// signal's usual action (ending ostt) itself.
-fn between_runs() -> &'static Arc<AtomicBool> {
-    static BETWEEN_RUNS: OnceLock<Arc<AtomicBool>> = OnceLock::new();
-    BETWEEN_RUNS.get_or_init(|| {
-        let between_runs = Arc::new(AtomicBool::new(true));
-        for signal in END_SIGNALS {
-            signal_hook::flag::register_conditional_default(signal, Arc::clone(&between_runs))
-                .expect("SIGINT, SIGTERM and SIGHUP can be handled");
-        }
-        between_runs
-    })
-}
-
-/// The end signals, caught while an agent runs so that ostt can stop the
-/// agent and remove its working directory before ending.
-struct EndSignals {
-    ids: Vec<signal_hook::SigId>,
-    pipes: Vec<(i32, tokio::net::UnixStream)>,
-}
-
-impl EndSignals {
-    fn register() -> std::io::Result<Self> {
-        let between_runs = between_runs();
-        // From here on, Drop restores the usual handling.
-        let mut signals = Self {
-            ids: Vec::new(),
-            pipes: Vec::new(),
-        };
-        between_runs.store(false, Ordering::SeqCst);
-        for signal in END_SIGNALS {
-            let (read, write) = std::os::unix::net::UnixStream::pair()?;
-            read.set_nonblocking(true)?;
-            signals
-                .ids
-                .push(signal_hook::low_level::pipe::register(signal, write)?);
-            signals
-                .pipes
-                .push((signal, tokio::net::UnixStream::from_std(read)?));
-        }
-        Ok(signals)
-    }
-
-    /// Waits for one of the signals and returns it.
-    async fn recv(&self) -> i32 {
-        let waits = self.pipes.iter().map(|(signal, pipe)| {
-            Box::pin(async move {
-                // Readable means the handler wrote a byte: the signal came.
-                let _ = pipe.readable().await;
-                *signal
-            })
-        });
-        futures_util::future::select_all(waits).await.0
-    }
-}
-
-impl Drop for EndSignals {
-    fn drop(&mut self) {
-        for id in self.ids.drain(..) {
-            signal_hook::low_level::unregister(id);
-        }
-        between_runs().store(true, Ordering::SeqCst);
-        // A signal that came after the last wait still ends ostt.
-        for (signal, pipe) in &self.pipes {
-            if pipe.try_read(&mut [0]).is_ok_and(|read| read > 0) {
-                let _ = signal_hook::low_level::emulate_default_handler(*signal);
-            }
-        }
-    }
-}
-
-/// Ends ostt as `signal` would have, after stopping the agent, if it was
-/// started, and removing the prompt and image it was given.
-fn end_by(signal: i32, group: Option<&mut AgentGroup>, workdir: &Path) -> ! {
-    tracing::warn!("Signal {signal} while an agent ran; stopping it");
-    if let Some(group) = group {
-        group.kill();
-    }
-    let _ = std::fs::remove_dir_all(workdir);
-    let _ = signal_hook::low_level::emulate_default_handler(signal);
-    // Only if the signal's usual action did not end ostt.
-    std::process::exit(128 + signal);
-}
-
 /// Executes an AI action by running its agent non-interactively.
 ///
 /// Constructs a prompt from the resolved messages, passes it to the agent on
@@ -542,7 +407,7 @@ pub async fn execute_ai_action(
                 anyhow::anyhow!("Failed to start agent '{binary}': {e}")
             }
         })?;
-    let mut group = AgentGroup::of(&child);
+    let mut group = ChildGroup::of(&child);
 
     // Write stdin while reading the output, both under the timeout: an image
     // prompt exceeds the pipe buffer, so writing first could block forever.
@@ -566,7 +431,9 @@ pub async fn execute_ai_action(
     };
     let output = tokio::select! {
         output = timeout_at(deadline, run) => output.map_err(|_| timed_out())??,
-        signal = ending.recv() => end_by(signal, Some(&mut group), workdir.path()),
+        signal = ending.recv() => end_by(signal, &mut group, || {
+            let _ = std::fs::remove_dir_all(workdir.path());
+        }),
     };
     group.exited();
 

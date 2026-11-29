@@ -680,7 +680,7 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
     let task = tokio::spawn(async move {
         let destination = model_destination(&task_entry);
         // Progress is shared with the TUI loop through a small mutex-protected snapshot.
-        if let Err(error) = crate::transcription::local_models::download_model_verified(
+        if let Err(error) = crate::transcription::local_models::download_model(
             &task_entry.url,
             &destination,
             task_entry.sha256.as_deref(),
@@ -711,10 +711,10 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
             );
             return Err(error);
         }
-        if let Ok(mut state) = status_state.lock() {
-            state.status = "Verifying".to_string();
-        }
         if is_custom {
+            if let Ok(mut state) = status_state.lock() {
+                state.status = "Verifying".to_string();
+            }
             // Custom URLs do not say which engine family they hold.
             let path = destination.clone();
             let provider = tokio::task::spawn_blocking(move || {

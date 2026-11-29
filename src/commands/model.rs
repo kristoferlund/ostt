@@ -282,7 +282,7 @@ pub async fn handle_model_local_download(model_id: String) -> anyhow::Result<()>
     }
 
     eprintln!("Downloading local model: {full_model_id}");
-    local_models::download_model_verified(
+    local_models::download_model(
         &entry.url,
         &destination,
         entry.sha256.as_deref(),

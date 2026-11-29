@@ -5,6 +5,8 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::TranscriptionConfig;
+#[cfg(unix)]
+use crate::process::group::{end_by, ChildGroup, EndSignals};
 
 pub(super) async fn transcribe(
     config: &TranscriptionConfig,
@@ -21,6 +23,10 @@ pub(super) async fn transcribe(
     let expanded = expand_audio_path_placeholder(command);
     tracing::debug!("External command transcription: {expanded}");
 
+    // Its own process group, so a timeout, a cancellation or a signal that
+    // ends ostt stops the command and anything it started.
+    #[cfg(unix)]
+    let ending = EndSignals::register()?;
     let mut process = shell_command(&expanded);
     process
         .env("OSTT_AUDIO_PATH", audio_path)
@@ -35,15 +41,25 @@ pub(super) async fn transcribe(
         .spawn()
         .map_err(|err| anyhow::anyhow!("failed to start external command: {err}"))?;
     #[cfg(unix)]
-    let mut group = ProcessGroupGuard::of(&child);
+    let mut group = ChildGroup::of(&child);
 
-    let output = if let Some(timeout_secs) = config.timeout_secs {
-        tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-            .await
-            .map_err(|_| anyhow::anyhow!("external command timed out after {timeout_secs}s"))??
-    } else {
-        child.wait_with_output().await?
+    let run = async {
+        if let Some(timeout_secs) = config.timeout_secs {
+            tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+                .await
+                .map_err(|_| anyhow::anyhow!("external command timed out after {timeout_secs}s"))?
+                .map_err(anyhow::Error::from)
+        } else {
+            Ok(child.wait_with_output().await?)
+        }
     };
+    #[cfg(unix)]
+    let output = tokio::select! {
+        output = run => output?,
+        signal = ending.recv() => end_by(signal, &mut group, || {}),
+    };
+    #[cfg(not(unix))]
+    let output = run.await?;
     #[cfg(unix)]
     group.exited();
 
@@ -72,15 +88,52 @@ pub(super) async fn transcribe(
     Ok(transcript)
 }
 
+/// Replaces `{audio_path}` with shell syntax that yields exactly the audio
+/// path, read from `OSTT_AUDIO_PATH` so the path is never parsed as shell
+/// code. What it inserts depends on the quotes around the placeholder:
+/// `"$OSTT_AUDIO_PATH"` outside quotes, `${OSTT_AUDIO_PATH}` inside double
+/// quotes, and inside single quotes it closes and reopens them around the
+/// variable, so `'file=@{audio_path}'` still becomes `file=@<path>`.
+/// A script that re-parses its argument, such as `sh -c '... {audio_path}'`,
+/// should use `"$OSTT_AUDIO_PATH"` itself.
 #[cfg(unix)]
 fn expand_audio_path_placeholder(command: &str) -> String {
-    // Pass the audio path through OSTT_AUDIO_PATH instead of interpolating it
-    // into shell syntax, neutralizing metacharacters even if the user wrapped
-    // {audio_path} in quotes in ostt.toml.
-    command
-        .replace("\"{audio_path}\"", "\"$OSTT_AUDIO_PATH\"")
-        .replace("'{audio_path}'", "\"$OSTT_AUDIO_PATH\"")
-        .replace("{audio_path}", "\"$OSTT_AUDIO_PATH\"")
+    const PLACEHOLDER: &str = "{audio_path}";
+    #[derive(Clone, Copy)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut expanded = String::with_capacity(command.len());
+    let mut quote = Quote::None;
+    let mut rest = command;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix(PLACEHOLDER) {
+            expanded.push_str(match quote {
+                Quote::None => "\"$OSTT_AUDIO_PATH\"",
+                Quote::Double => "${OSTT_AUDIO_PATH}",
+                Quote::Single => "'\"$OSTT_AUDIO_PATH\"'",
+            });
+            rest = after;
+            continue;
+        }
+        let mut len = c.len_utf8();
+        match (quote, c) {
+            (Quote::None, '\'') => quote = Quote::Single,
+            (Quote::Single, '\'') | (Quote::Double, '"') => quote = Quote::None,
+            (Quote::None, '"') => quote = Quote::Double,
+            // A backslash outside single quotes escapes the next character.
+            (Quote::None | Quote::Double, '\\') => {
+                len += rest[len..].chars().next().map_or(0, char::len_utf8);
+            }
+            _ => {}
+        }
+        expanded.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    expanded
 }
 
 #[cfg(windows)]
@@ -89,30 +142,6 @@ fn expand_audio_path_placeholder(command: &str) -> String {
         .replace("\"{audio_path}\"", "\"%OSTT_AUDIO_PATH%\"")
         .replace("'{audio_path}'", "\"%OSTT_AUDIO_PATH%\"")
         .replace("{audio_path}", "\"%OSTT_AUDIO_PATH%\"")
-}
-
-#[cfg(unix)]
-struct ProcessGroupGuard(Option<libc::pid_t>);
-
-#[cfg(unix)]
-impl ProcessGroupGuard {
-    fn of(child: &tokio::process::Child) -> Self {
-        Self(child.id().and_then(|id| libc::pid_t::try_from(id).ok()))
-    }
-
-    fn exited(&mut self) {
-        self.0 = None;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: killpg only sends a signal to our child's process group.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
-    }
 }
 
 #[cfg(unix)]
@@ -144,11 +173,17 @@ mod tests {
         );
         assert_eq!(
             expand_audio_path_placeholder("asr \"{audio_path}\""),
-            "asr \"$OSTT_AUDIO_PATH\""
+            "asr \"${OSTT_AUDIO_PATH}\""
         );
         assert_eq!(
             expand_audio_path_placeholder("asr '{audio_path}'"),
-            "asr \"$OSTT_AUDIO_PATH\""
+            "asr ''\"$OSTT_AUDIO_PATH\"''"
+        );
+        assert_eq!(
+            expand_audio_path_placeholder(
+                "asr \"in {audio_path}\" 'f=@{audio_path}' \\'{audio_path}"
+            ),
+            "asr \"in ${OSTT_AUDIO_PATH}\" 'f=@'\"$OSTT_AUDIO_PATH\"'' \\'\"$OSTT_AUDIO_PATH\""
         );
     }
 
@@ -164,6 +199,8 @@ mod tests {
             "printf '%s' {audio_path}",
             "printf '%s' \"{audio_path}\"",
             "printf '%s' '{audio_path}'",
+            "printf '%s' 'file=@{audio_path}'",
+            "printf '%s' \"file=@{audio_path}\"",
         ] {
             let config = TranscriptionConfig::new_external(
                 TranscriptionProvider::Command,
@@ -175,7 +212,12 @@ mod tests {
                 IndexMap::new(),
             );
             let out = transcribe(&config, &nasty).await.unwrap();
-            assert_eq!(out, nasty.to_string_lossy());
+            let prefix = if template.contains("file=@") {
+                "file=@"
+            } else {
+                ""
+            };
+            assert_eq!(out, format!("{prefix}{}", nasty.display()), "{template}");
             assert!(!marker.exists(), "metacharacters must not execute");
         }
     }

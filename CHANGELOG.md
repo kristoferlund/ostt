@@ -14,9 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Verify local model SHA-256 checksums before moving downloads into place and delete mismatches immediately; reject remote registry entries with unsafe IDs, non-HTTPS URLs, or missing checksums.
-- Pass `{audio_path}` to external `command` providers through `OSTT_AUDIO_PATH` (avoiding shell-quoting issues on Windows and quoted templates on Unix), close stdin, and terminate process groups on timeout.
-- Write stdin concurrently with reading stdout/stderr in bash processing actions and terminate their process groups on timeout or cancellation, preventing pipe deadlocks on large transcripts and orphaned child processes.
-- Return an error instead of silently overwriting all stored API keys when `~/.local/share/ostt/credentials` contains invalid TOML.
+- Pass `{audio_path}` to external `command` providers through `OSTT_AUDIO_PATH`, so it becomes exactly the audio path wherever it appears: bare, in double quotes, or in single quotes such as `curl -F 'file=@{audio_path}'`. External commands get no stdin, and they and everything they start are stopped on timeout, cancellation, or a signal that ends ostt (Ctrl-C, closing the terminal).
+- Write stdin concurrently with reading stdout/stderr in bash processing actions, preventing pipe deadlocks on large transcripts, and stop the command and everything it started on timeout, cancellation, or a signal that ends ostt.
+- Return an error instead of silently overwriting all stored API keys when `~/.local/share/ostt/credentials` contains invalid TOML. Reading a key from such a file now also fails with that error instead of acting as if no key were saved.
 - Write `ostt.toml` updates atomically with 0600 permissions while preserving dotfiles symlinks, defer `umask(0o077)` until after `ostt completions install`, pass `--` to `notify-send`, redact `api_key` in `TranscriptionConfig` debug output, strip query strings from model download error logs, and choose a non-colliding XML delimiter if a transcript contains `</text>`.
 
 ## 0.0.35 - 2026-11-08

@@ -22,6 +22,7 @@ pub async fn execute_bash_action(
     input: &str,
     attachment: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
+    use crate::process::group::{end_by, ChildGroup, EndSignals};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
@@ -32,12 +33,14 @@ pub async fn execute_bash_action(
     tracing::debug!("Executing bash command: {}", command);
 
     // Spawn `sh -c <command>` with stdin piped and stdout/stderr captured.
-    // Put the shell in its own process group so timeouts/cancellations kill
-    // both the shell and any child processes it spawned.
+    // Put the shell in its own process group so timeouts, cancellations and
+    // signals that end ostt kill both the shell and anything it started.
+    let ending = EndSignals::register()?;
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command).kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    cmd.arg("-c")
+        .arg(command)
+        .kill_on_drop(true)
+        .process_group(0);
     if let Some(path) = attachment {
         cmd.env("OSTT_ATTACHMENT", path);
     }
@@ -50,8 +53,7 @@ pub async fn execute_bash_action(
             tracing::error!("Bash command failed to start: {e}");
             anyhow::anyhow!("Command failed to start: {e}. Make sure the command is installed.")
         })?;
-    #[cfg(unix)]
-    let mut group = BashGroup::of(&child);
+    let mut group = ChildGroup::of(&child);
 
     // Write stdin concurrently with reading stdout/stderr under the timeout so
     // inputs larger than the OS pipe buffer (~64 KiB) cannot deadlock.
@@ -70,11 +72,13 @@ pub async fn execute_bash_action(
         written.map_err(|e| anyhow::anyhow!("Failed to write stdin to command: {e}"))?;
         output.map_err(|e| anyhow::anyhow!("Failed to wait for command: {e}"))
     };
-    let output = timeout(COMMAND_TIMEOUT, run).await.map_err(|_| {
-        tracing::error!("Bash command timed out after 30 seconds: {}", command);
-        anyhow::anyhow!("Command timed out after 30 seconds")
-    })??;
-    #[cfg(unix)]
+    let output = tokio::select! {
+        output = timeout(COMMAND_TIMEOUT, run) => output.map_err(|_| {
+            tracing::error!("Bash command timed out after 30 seconds: {}", command);
+            anyhow::anyhow!("Command timed out after 30 seconds")
+        })??,
+        signal = ending.recv() => end_by(signal, &mut group, || {}),
+    };
     group.exited();
 
     // Check exit status
@@ -103,30 +107,6 @@ pub async fn execute_bash_action(
         stdout.len()
     );
     Ok(stdout)
-}
-
-#[cfg(unix)]
-struct BashGroup(Option<libc::pid_t>);
-
-#[cfg(unix)]
-impl BashGroup {
-    fn of(child: &tokio::process::Child) -> Self {
-        Self(child.id().and_then(|id| libc::pid_t::try_from(id).ok()))
-    }
-
-    fn exited(&mut self) {
-        self.0 = None;
-    }
-}
-
-#[cfg(unix)]
-impl Drop for BashGroup {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: killpg only sends a signal to our child's process group.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
-    }
 }
 
 #[cfg(test)]
