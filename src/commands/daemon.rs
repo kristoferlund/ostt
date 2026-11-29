@@ -241,7 +241,11 @@ fn active_local_model_from_config(config: &OsttConfig) -> Option<String> {
         config.transcription.provider.as_deref(),
         config.transcription.model.as_deref(),
     ) {
-        (Some("whisper" | "parakeet" | "local"), Some(model_id)) => Some(model_id.to_string()),
+        (Some(provider_id), Some(model_id))
+            if crate::transcription::TranscriptionProvider::is_local_id(provider_id) =>
+        {
+            Some(model_id.to_string())
+        }
         _ => None,
     }
 }
@@ -282,7 +286,17 @@ fn service_file_path() -> PathBuf {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn macos_plist_content(exe: &std::path::Path) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -311,11 +325,20 @@ fn macos_plist_content(exe: &std::path::Path) -> String {
 </dict>
 </plist>
 "#,
-        exe = exe.display(),
+        exe = xml_escape(&exe.to_string_lossy()),
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn systemd_quote(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn linux_systemd_content(exe: &std::path::Path) -> String {
     format!(
         "[Unit]\n\
@@ -332,6 +355,20 @@ fn linux_systemd_content(exe: &std::path::Path) -> String {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        exe = exe.display(),
+        exe = systemd_quote(&exe.to_string_lossy()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_files_escape_paths_with_spaces_and_special_chars() {
+        let exe = std::path::Path::new("/opt/my tools/ostt & co/ostt");
+        let plist = macos_plist_content(exe);
+        assert!(plist.contains("<string>/opt/my tools/ostt &amp; co/ostt</string>"));
+        let unit = linux_systemd_content(exe);
+        assert!(unit.contains("ExecStart=\"/opt/my tools/ostt & co/ostt\" daemon run"));
+    }
 }

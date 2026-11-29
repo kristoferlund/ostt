@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Return `logging::init_logging`'s `WorkerGuard` to the caller instead of holding it in a `static` so buffered log lines flush cleanly on process exit.
 - Emit Linux `evdev` numeric keycode pairs for `ydotool` 1.x (fixing GNOME Wayland auto-paste, #88), advertise standard UTF-8 MIME types in `wl-copy` (fixing non-ASCII paste in XWayland/Chromium/GTK), avoid corrupting image/binary clipboards during paste restore, preserve trailing newlines on restore, fix Hyprland focus-wait early return on transient unfocused state, and set `--title ostt` across all popup terminals.
 - Merge top-level flags before `ostt record` (e.g. `ostt -c record`) instead of dropping them, and update `replay`/`daemon` CLI help text.
+- Harden the local model daemon: acquire an exclusive `flock` lock before loading models, handle `SIGTERM`/`SIGINT` cleanly, verify PID ownership before unlinking socket/PID on exit, handle connections concurrently with frame size/timeout caps while serializing inference, verify `expected_model_id` on transcription requests, wait for the old daemon to exit on reload, escape executable paths in systemd/launchd service files, and avoid in-process GPU double-loads on daemon inference errors.
+- Enable SQLite WAL mode with a 5-second `busy_timeout`, order history by monotonic `id DESC` (fixing DST fall-back ordering), and skip individual rows with invalid timestamps instead of failing the entire history view.
 
 ## 0.0.35 - 2026-11-08
 
