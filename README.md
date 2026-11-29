@@ -58,7 +58,7 @@ Start here:
 - [Processing Actions](https://ostt.ai/guide/processing)
 - [Configuration](https://ostt.ai/guide/configuration)
 - [Why OSTT?](https://ostt.ai/guide/why-ostt)
-- Platform setup: [macOS](https://ostt.ai/guide/platforms/macos), [Omarchy / Hyprland](https://ostt.ai/guide/platforms/hyprland), [GNOME](https://ostt.ai/guide/platforms/gnome), [KDE Plasma](https://ostt.ai/guide/platforms/kde)
+- Platform setup: [macOS](https://ostt.ai/guide/platforms/macos), [Omarchy / Hyprland](https://ostt.ai/guide/platforms/hyprland) (and the [OSTT Dictation Omarchy plugin](https://github.com/kristoferlund/ostt-omarchy-dictate)), [GNOME](https://ostt.ai/guide/platforms/gnome), [KDE Plasma](https://ostt.ai/guide/platforms/kde)
 - [Providers and Models](https://ostt.ai/reference/providers)
 
 ## Install
@@ -112,8 +112,10 @@ Other programs can rely on:
 - **Exit status:** 0 on success; 3 when `record`, `transcribe` or `retry` output the unprocessed transcription because processing failed; 2 when the command line cannot be parsed; 1 for any other failure. `ostt launch` exits 0 once the popup is open.
 - **Errors** on stderr, starting with `Error: ` and followed by the causes (`Caused by:`); a command line that cannot be parsed starts with `error: ` instead.
 - **JSON lists** with `--format json`, an empty list when there is nothing to list:
-  - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), and `error` when the action's agent is unknown or not valid.
+  - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), `prompt_in_args`, and `error` when the action's agent is unknown or not valid.
   - `ostt agent list`: `id`, `name`, `installed`, `path`, `images`, `prompt_in_args`, `builtin`; an agent defined but not valid has `id`, `name` and `error`.
+  - `ostt model current`: `model`, `provider`, `model_id`, `local`; exits non-zero when no model is selected.
+- **`ostt paste`:** reads text from stdin and pastes into the focused app using `[output.paste]`, letting integrations check window focus before pasting.
 - **`ostt agent models <id>`:** the models an agent offers, one per line; nothing for an agent with no list, and an error when its models command fails.
 
 ## Common Commands
@@ -141,7 +143,7 @@ ostt --version               # Show version
 ostt --help                  # Show help
 ```
 
-Common aliases: `r` for `record`, `t` for `transcribe`, `l` for `launch`, `p` for `process`, `a` for `auth`, `h` for `history`, `k` for `keyword`, `c` for `config`, and `rp` for `replay`.
+Common aliases: `r` for `record`, `t` for `transcribe`, `l` for `launch`, `p` for `process`, `d` for `daemon`, `a` for `auth`, `h` for `history`, `k` for `keyword`, `c` for `config`, and `rp` for `replay`.
 
 ## Providers
 
