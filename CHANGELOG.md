@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Updated built-in AI processing agent configurations for current CLIs: GitHub Copilot now reads prompts from stdin with `-s` (eliminating `/proc` prompt exposure and enabling Copilot in integrations like `ostt-omarchy`) and adds `--disallow-temp-dir`, `--disable-client-telemetry`, and `--sync-session=off`; Claude Code adds `--safe-mode` and `--no-chrome` (skipping hooks, plugins, skills, and `CLAUDE.md` while preserving OAuth); Codex disables additional default-on 0.170 features including `code_mode_host`, external/in-app browser, remote plugins, and skill discovery; OpenCode adds `--archived`; Gemini CLI adds `--extensions none` and dynamic model discovery via `--list-models`; Pi adds `--exclude-tools *` and `--offline`; Oh My Pi adds `--no-context-files` and `--no-pty`; Hermes adds `--max-turns 1`.
+- The updated built-in agents need recent CLI versions, since older ones may reject the new flags and every processing action with that agent then fails. Versions tested: Claude Code 2.1.328, GitHub Copilot 1.0.114 (older versions do not read the prompt from stdin with `-s`), Codex 0.170.0, OpenCode 2.3.2, Gemini CLI 0.69.0, Pi 1.5.2, Oh My Pi 19.0.0, and Hermes 0.21.3. Update your agent CLI if processing fails with an unknown option.
 
 ### Fixed
 
