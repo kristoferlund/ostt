@@ -58,7 +58,7 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     tui.set_sample_rate(actual_sample_rate);
 
     // External popup/launcher integrations use SIGUSR1 to finish the active recording.
-    let active_recording_guard =
+    let mut active_recording_guard =
         ActiveRecordingGuard::start(term.clone()).context("failed to mark recorder as active")?;
 
     // Cancel means discard the in-memory samples; only a transcribe action persists audio.
@@ -68,8 +68,10 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
         return finish_recording_without_output(&mut tui);
     }
 
-    // Once recording has stopped, external triggers should no longer target this process.
-    drop(active_recording_guard);
+    // Remove recording.pid now so new launcher invocations won't target this
+    // process, while keeping the SIGUSR1 handler installed until handle_record
+    // returns so an in-flight signal cannot kill ostt mid-save/transcribe.
+    active_recording_guard.remove_pid_file();
 
     let output_format = resolve_recording_output_format(config, model_override.as_ref());
     let Some(filepath) = storage::save_recording(&mut audio_recorder, &output_format)
@@ -459,7 +461,9 @@ fn run_recording_loop(
                     tracing::debug!("Recording: {:.1}s recorded", duration_secs);
                 }
 
-                tui.render_waveform(&audio_recorder.samples(), audio_recorder.take_true_peak())
+                let recent =
+                    audio_recorder.recent_samples((actual_sample_rate as usize / 20).max(2048));
+                tui.render_waveform(&recent, audio_recorder.take_true_peak())
                     .map_err(|e| anyhow::anyhow!(e.to_string()))
                     .context("failed to render recording waveform")?;
             }
@@ -468,7 +472,9 @@ fn run_recording_loop(
             RecordingCommand::TogglePause => {
                 audio_recorder.toggle_pause();
                 tui.is_paused = audio_recorder.is_paused();
-                tui.render_waveform(&audio_recorder.samples(), audio_recorder.take_true_peak())
+                let recent =
+                    audio_recorder.recent_samples((actual_sample_rate as usize / 20).max(2048));
+                tui.render_waveform(&recent, audio_recorder.take_true_peak())
                     .map_err(|e| anyhow::anyhow!(e.to_string()))
                     .context("failed to render recording waveform")?;
             }

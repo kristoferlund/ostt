@@ -421,8 +421,7 @@ pub async fn handle_launch(
     // Detach the child process — we don't wait for it.
     drop(child);
 
-    // Exit the process immediately so the caller (hotkey, shell) doesn't block.
-    std::process::exit(0);
+    Ok(())
 }
 
 #[cfg(test)]
