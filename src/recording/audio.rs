@@ -9,10 +9,11 @@ use crate::config::OsttConfig;
 use super::ffmpeg::find_ffmpeg;
 use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat};
 use hound::WavWriter;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "linux")]
@@ -42,7 +43,7 @@ pub struct AudioRecorder {
     /// Number of channels in device's native format
     device_channels: usize,
     /// Whether recording is currently paused
-    is_paused: Arc<Mutex<bool>>,
+    is_paused: Arc<AtomicBool>,
     /// Device name or "default" to use the system default device
     device: String,
     /// Frame count of the first buffer the device delivered, 0 until one arrives.
@@ -63,7 +64,7 @@ impl AudioRecorder {
             true_peak: Arc::new(AtomicU16::new(0)),
             stream: None,
             device_channels: 1,
-            is_paused: Arc::new(Mutex::new(false)),
+            is_paused: Arc::new(AtomicBool::new(false)),
             device: config.audio.device.clone(),
             first_buffer_frames: Arc::new(AtomicUsize::new(0)),
             stream_error: Arc::new(Mutex::new(None)),
@@ -100,54 +101,36 @@ impl AudioRecorder {
             .context("Failed to read input device configuration")?;
         let device_sample_rate = device_config.sample_rate().0;
         let num_channels = device_config.channels() as usize;
+        let sample_format = device_config.sample_format();
+
+        if device_sample_rate == 0 || num_channels == 0 {
+            return Err(anyhow!(
+                "Invalid audio device configuration: {}Hz, {} channels",
+                device_sample_rate,
+                num_channels
+            ));
+        }
 
         tracing::debug!(
-            "Device configuration: {}Hz, {} channels",
+            "Device configuration: {}Hz, {} channels, {:?}",
             device_sample_rate,
-            num_channels
+            num_channels,
+            sample_format
         );
 
         // Update to actual device parameters
         self.sample_rate = device_sample_rate;
         self.device_channels = num_channels;
 
-        // Set up audio callback with cloned Arc references
-        let samples_arc = Arc::clone(&self.samples);
-        let pause_arc = Arc::clone(&self.is_paused);
-        let true_peak_arc = Arc::clone(&self.true_peak);
-        let first_buffer_arc = Arc::clone(&self.first_buffer_frames);
-        let stream_error_arc = Arc::clone(&self.stream_error);
-        let callback_channels = num_channels;
-
-        let stream = device
-            .build_input_stream(
-                &device_config.into(),
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    // Before the pause check: a recording paused before the
-                    // first buffer arrives must not look like a dead device.
-                    note_device_delivery(&first_buffer_arc, data, callback_channels);
-
-                    let is_paused = *pause_arc.lock().unwrap();
-                    if !is_paused {
-                        // Track the peak of the raw, un-downmixed samples so a
-                        // hot single channel still registers as clipping.
-                        let peak = data.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
-                        true_peak_arc.fetch_max(peak, Ordering::Relaxed);
-                        Self::handle_audio_callback(data, &samples_arc, callback_channels);
-                    }
-                },
-                move |err| {
-                    tracing::error!("Audio stream error: {}", err);
-                    // Keep the first error so the recording loop can surface it;
-                    // the log alone left the user staring at a dead waveform.
-                    let mut slot = stream_error_arc.lock().unwrap();
-                    if slot.is_none() {
-                        *slot = Some(err.to_string());
-                    }
-                },
-                None,
-            )
-            .context("Failed to create audio input stream")?;
+        let stream_config: cpal::StreamConfig = device_config.into();
+        let stream = match sample_format {
+            SampleFormat::I16 => self.build_typed_stream::<i16>(&device, &stream_config),
+            SampleFormat::F32 => self.build_typed_stream::<f32>(&device, &stream_config),
+            SampleFormat::I32 => self.build_typed_stream::<i32>(&device, &stream_config),
+            SampleFormat::U16 => self.build_typed_stream::<u16>(&device, &stream_config),
+            other => Err(anyhow!("Unsupported input sample format: {other:?}")),
+        }
+        .context("Failed to create audio input stream")?;
 
         // Start playback and store stream
         stream
@@ -157,6 +140,57 @@ impl AudioRecorder {
 
         tracing::debug!("Audio stream started");
         Ok(())
+    }
+
+    fn build_typed_stream<T>(
+        &self,
+        device: &cpal::Device,
+        stream_config: &cpal::StreamConfig,
+    ) -> Result<cpal::Stream>
+    where
+        T: cpal::SizedSample + Sample,
+        i16: FromSample<T>,
+    {
+        let samples_arc = Arc::clone(&self.samples);
+        let pause_arc = Arc::clone(&self.is_paused);
+        let true_peak_arc = Arc::clone(&self.true_peak);
+        let first_buffer_arc = Arc::clone(&self.first_buffer_frames);
+        let stream_error_arc = Arc::clone(&self.stream_error);
+        let callback_channels = self.device_channels;
+
+        let stream = device.build_input_stream(
+            stream_config,
+            move |data: &[T], _: &cpal::InputCallbackInfo| {
+                // Before the pause check: a recording paused before the
+                // first buffer arrives must not look like a dead device.
+                note_device_delivery(&first_buffer_arc, data.len(), callback_channels);
+
+                if !pause_arc.load(Ordering::Relaxed) {
+                    // Track the peak of the raw, un-downmixed samples so a
+                    // hot single channel still registers as clipping.
+                    let peak = data
+                        .iter()
+                        .map(|&s| i16::from_sample(s).unsigned_abs())
+                        .max()
+                        .unwrap_or(0);
+                    true_peak_arc.fetch_max(peak, Ordering::Relaxed);
+                    Self::handle_audio_callback(data, &samples_arc, callback_channels);
+                }
+            },
+            move |err| {
+                tracing::error!("Audio stream error: {}", err);
+                // Keep the first error so the recording loop can surface it;
+                // the log alone left the user staring at a dead waveform.
+                let mut slot = stream_error_arc
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.is_none() {
+                    *slot = Some(err.to_string());
+                }
+            },
+            None,
+        )?;
+        Ok(stream)
     }
 
     /// Stops recording and saves audio to the specified output file.
@@ -176,7 +210,12 @@ impl AudioRecorder {
         // Stop the audio stream
         self.stream = None;
 
-        let samples = self.samples.lock().unwrap().clone();
+        let samples = std::mem::take(
+            &mut *self
+                .samples
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
         let sample_count = samples.len();
 
         if sample_count == 0 {
@@ -223,23 +262,24 @@ impl AudioRecorder {
     /// Handles incoming audio data from the audio callback.
     ///
     /// Converts multi-channel audio to mono by averaging all channels.
-    fn handle_audio_callback(
-        data: &[i16],
-        samples_arc: &Arc<Mutex<Vec<i16>>>,
-        num_channels: usize,
-    ) {
-        let mut samples = samples_arc.lock().unwrap();
+    fn handle_audio_callback<T>(data: &[T], samples_arc: &Arc<Mutex<Vec<i16>>>, num_channels: usize)
+    where
+        T: Sample,
+        i16: FromSample<T>,
+    {
+        let mut samples = samples_arc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         match num_channels {
             1 => {
-                // Mono: use samples directly
-                samples.extend_from_slice(data);
+                samples.extend(data.iter().map(|&s| i16::from_sample(s)));
             }
             2 => {
                 // Stereo: average pairs of samples
                 for chunk in data.chunks_exact(2) {
-                    let left = chunk[0] as i32;
-                    let right = chunk[1] as i32;
+                    let left = i16::from_sample(chunk[0]) as i32;
+                    let right = i16::from_sample(chunk[1]) as i32;
                     let mono = ((left + right) / 2) as i16;
                     samples.push(mono);
                 }
@@ -247,7 +287,7 @@ impl AudioRecorder {
             _ => {
                 // Multi-channel: average all channels per sample
                 for chunk in data.chunks_exact(num_channels) {
-                    let sum: i32 = chunk.iter().map(|&s| s as i32).sum();
+                    let sum: i32 = chunk.iter().map(|&s| i16::from_sample(s) as i32).sum();
                     let mono = (sum / num_channels as i32) as i16;
                     samples.push(mono);
                 }
@@ -305,9 +345,26 @@ impl AudioRecorder {
         // Find ffmpeg binary before building the conversion command.
         let ffmpeg_path = find_ffmpeg()?;
 
-        // Build ffmpeg command
+        // Encode to a sibling temp file with the same extension so ffmpeg picks
+        // the right muxer, and only move it into place on success so a failed
+        // run never leaves a corrupt recording in history.
+        let ext = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("tmp");
+        let temp_output = tempfile::Builder::new()
+            .prefix(".ostt-enc-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(output_path.parent().unwrap_or(Path::new(".")))
+            .context("failed to create temporary encoded output file")?
+            .into_temp_path();
+
+        // Build ffmpeg command; pass -nostdin and null stdin so raw-mode TUI
+        // keypresses cannot abort or hang encoding.
         let mut cmd = Command::new(&ffmpeg_path);
-        cmd.arg("-loglevel")
+        cmd.stdin(Stdio::null())
+            .arg("-nostdin")
+            .arg("-loglevel")
             .arg("error")
             .arg("-i")
             .arg(input_wav)
@@ -315,19 +372,28 @@ impl AudioRecorder {
             .arg(codec)
             .arg("-ac")
             .arg("1") // Force mono
-            .arg("-y"); // Overwrite output
+            .arg("-y"); // Overwrite temp output
 
         // Add any additional ffmpeg options from format string
         for option in &format_parts[1..] {
             cmd.arg(option);
         }
 
-        cmd.arg(output_path);
+        cmd.arg(&temp_output);
 
         // Execute ffmpeg
         let output = cmd.output()?;
 
         if output.status.success() {
+            let encoded_len = std::fs::metadata(&temp_output)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if encoded_len == 0 {
+                return Err(anyhow!("Audio encoding produced an empty file"));
+            }
+            temp_output
+                .persist(output_path)
+                .map_err(|err| anyhow!("Failed to persist encoded audio: {}", err.error))?;
             tracing::debug!("Audio converted to {} format", codec);
             Ok(())
         } else {
@@ -341,12 +407,29 @@ impl AudioRecorder {
 
     /// Returns a clone of all recorded samples.
     pub fn samples(&self) -> Vec<i16> {
-        self.samples.lock().unwrap().clone()
+        self.samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Returns up to `max_len` of the most recent recorded samples without
+    /// cloning the entire recording buffer.
+    pub fn recent_samples(&self, max_len: usize) -> Vec<i16> {
+        let guard = self
+            .samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = guard.len().saturating_sub(max_len);
+        guard[start..].to_vec()
     }
 
     /// Returns the number of recorded samples.
     pub fn sample_count(&self) -> usize {
-        self.samples.lock().unwrap().len()
+        self.samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     /// Returns the highest absolute raw sample seen across all channels since
@@ -373,7 +456,10 @@ impl AudioRecorder {
 
     /// Takes the first error the audio backend reported on the capture stream.
     pub fn take_stream_error(&self) -> Option<String> {
-        self.stream_error.lock().unwrap().take()
+        self.stream_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Returns the configured device name ("default" or a name/index).
@@ -383,26 +469,25 @@ impl AudioRecorder {
 
     /// Pauses recording without stopping the audio stream or losing samples.
     pub fn pause(&self) {
-        *self.is_paused.lock().unwrap() = true;
+        self.is_paused.store(true, Ordering::Relaxed);
         tracing::debug!("Recording paused");
     }
 
     /// Resumes recording from a paused state.
     pub fn resume(&self) {
-        *self.is_paused.lock().unwrap() = false;
+        self.is_paused.store(false, Ordering::Relaxed);
         tracing::debug!("Recording resumed");
     }
 
     /// Returns whether recording is currently paused.
     pub fn is_paused(&self) -> bool {
-        *self.is_paused.lock().unwrap()
+        self.is_paused.load(Ordering::Relaxed)
     }
 
     /// Toggles between paused and recording states.
     pub fn toggle_pause(&self) {
-        let mut paused = self.is_paused.lock().unwrap();
-        *paused = !*paused;
-        if *paused {
+        let was_paused = self.is_paused.fetch_xor(true, Ordering::Relaxed);
+        if !was_paused {
             tracing::debug!("Recording paused");
         } else {
             tracing::debug!("Recording resumed");
@@ -416,8 +501,8 @@ impl AudioRecorder {
 /// Called for every buffer, silent ones included: a silent room still delivers
 /// full buffers of zeros, so only the complete absence of buffers means the
 /// capture stream is dead.
-fn note_device_delivery(first_buffer_frames: &AtomicUsize, data: &[i16], channels: usize) {
-    let frames = data.len() / channels;
+fn note_device_delivery(first_buffer_frames: &AtomicUsize, sample_len: usize, channels: usize) {
+    let frames = sample_len.checked_div(channels).unwrap_or(0);
     if frames > 0 {
         let _ =
             first_buffer_frames.compare_exchange(0, frames, Ordering::Relaxed, Ordering::Relaxed);
@@ -439,16 +524,15 @@ fn find_device_by_name(host: &cpal::Host, device_spec: &str) -> Result<cpal::Dev
             .input_devices()
             .map_err(|e| anyhow!("Failed to enumerate devices: {e}"))?
             .collect();
-
-        if index < devices.len() {
-            return Ok(devices.into_iter().nth(index).unwrap());
-        } else {
-            return Err(anyhow!(
-                "Device index {} is out of range (0-{})",
-                index,
-                devices.len().saturating_sub(1)
-            ));
+        let len = devices.len();
+        if let Some(device) = devices.into_iter().nth(index) {
+            return Ok(device);
         }
+        return Err(anyhow!(
+            "Device index {} is out of range (0-{})",
+            index,
+            len.saturating_sub(1)
+        ));
     }
 
     // Try to find by name
@@ -469,6 +553,19 @@ fn find_device_by_name(host: &cpal::Host, device_spec: &str) -> Result<cpal::Dev
     ))
 }
 
+#[cfg(target_os = "linux")]
+struct StderrRestoreGuard(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for StderrRestoreGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::dup2(self.0, libc::STDERR_FILENO);
+            libc::close(self.0);
+        }
+    }
+}
+
 /// Temporarily redirects stderr to /dev/null to suppress ALSA library warnings on Linux.
 /// On non-Linux platforms, this is a no-op since ALSA doesn't exist.
 #[cfg(target_os = "linux")]
@@ -476,6 +573,11 @@ fn suppress_alsa_warnings<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T>,
 {
+    static STDERR_LOCK: Mutex<()> = Mutex::new(());
+    let _lock = STDERR_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     // Open /dev/null for writing
     let dev_null = OpenOptions::new()
         .write(true)
@@ -489,24 +591,16 @@ where
     if old_stderr == -1 {
         return Err(anyhow!("Failed to duplicate stderr"));
     }
+    let _restore = StderrRestoreGuard(old_stderr);
 
     // Redirect stderr to /dev/null
     let redirect_result = unsafe { libc::dup2(dev_null_fd, libc::STDERR_FILENO) };
     if redirect_result == -1 {
-        unsafe { libc::close(old_stderr) };
         return Err(anyhow!("Failed to redirect stderr"));
     }
 
-    // Execute the closure
-    let result = f();
-
-    // Restore the original stderr
-    unsafe {
-        libc::dup2(old_stderr, libc::STDERR_FILENO);
-        libc::close(old_stderr);
-    }
-
-    result
+    // Execute the closure; `_restore` restores stderr even on panic.
+    f()
 }
 
 /// On non-Linux platforms, no stderr suppression is needed since ALSA doesn't exist.
@@ -529,7 +623,7 @@ mod tests {
         // a broken audio stack looking like an ostt hang.
         let first_buffer_frames = AtomicUsize::new(0);
 
-        note_device_delivery(&first_buffer_frames, &[0i16; 960], 2);
+        note_device_delivery(&first_buffer_frames, 960, 2);
 
         assert_eq!(first_buffer_frames.load(Ordering::Relaxed), 480);
     }
@@ -538,7 +632,7 @@ mod tests {
     fn a_device_that_delivers_nothing_is_never_marked() {
         let first_buffer_frames = AtomicUsize::new(0);
 
-        note_device_delivery(&first_buffer_frames, &[], 1);
+        note_device_delivery(&first_buffer_frames, 0, 1);
 
         assert_eq!(first_buffer_frames.load(Ordering::Relaxed), 0);
     }
@@ -549,9 +643,30 @@ mod tests {
         // absence from the log localises the fault to audio startup.
         let first_buffer_frames = AtomicUsize::new(0);
 
-        note_device_delivery(&first_buffer_frames, &[0i16; 480], 1);
-        note_device_delivery(&first_buffer_frames, &[0i16; 960], 1);
+        note_device_delivery(&first_buffer_frames, 480, 1);
+        note_device_delivery(&first_buffer_frames, 960, 1);
 
         assert_eq!(first_buffer_frames.load(Ordering::Relaxed), 480);
+    }
+
+    #[test]
+    fn recent_samples_returns_only_trailing_window() {
+        let recorder = AudioRecorder::new(&OsttConfig::default());
+        {
+            let mut buf = recorder.samples.lock().unwrap();
+            buf.extend(0_i16..10_000_i16);
+        }
+        assert_eq!(recorder.recent_samples(4), vec![9996, 9997, 9998, 9999]);
+        assert_eq!(recorder.recent_samples(20_000).len(), 10_000);
+    }
+
+    #[test]
+    fn handle_audio_callback_converts_f32_stereo_to_mono_i16() {
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        AudioRecorder::handle_audio_callback(&[0.5_f32, 0.5_f32, -0.5_f32, -0.5_f32], &samples, 2);
+        let out = samples.lock().unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out[0] > 16000 && out[0] < 17000);
+        assert!(out[1] < -16000 && out[1] > -17000);
     }
 }

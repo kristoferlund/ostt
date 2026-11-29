@@ -6,23 +6,20 @@
 //! Automatically cleans up old log files, keeping only the 7 most recent days.
 
 use std::fs;
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::path::Path;
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling;
 use tracing_subscriber::prelude::*;
 
-/// Global non-blocking guard holder to keep the appender alive for the program lifetime.
-static APPENDER_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
-
 /// Initializes the logging system with file-based output.
 ///
-/// Sets up a non-blocking rolling file appender that rotates daily.
-/// Log level is controlled by the RUST_LOG environment variable (defaults to "info").
+/// Returns the [`WorkerGuard`] that MUST be held by the caller until exit so
+/// buffered log lines are flushed before the process terminates.
 ///
 /// # Errors
 /// - If the log directory cannot be determined or created
 /// - If the subscriber initialization fails
-pub fn init_logging() -> Result<(), anyhow::Error> {
+pub fn init_logging() -> Result<WorkerGuard, anyhow::Error> {
     let log_dir = crate::app_dirs::log_dir()?;
 
     // Clean up old log files before initializing new logging
@@ -32,11 +29,6 @@ pub fn init_logging() -> Result<(), anyhow::Error> {
 
     let file_appender = rolling::daily(&log_dir, "ostt.log");
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-
-    // Store the guard in a static to keep it alive for the program lifetime
-    APPENDER_GUARD
-        .set(guard)
-        .map_err(|_| anyhow::anyhow!("Logging already initialized"))?;
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -54,7 +46,7 @@ pub fn init_logging() -> Result<(), anyhow::Error> {
         .init();
 
     tracing::debug!("Logging initialized. Log file: {}", log_dir.display());
-    Ok(())
+    Ok(guard)
 }
 
 /// Cleans up old log files, keeping only the 7 most recent days.
@@ -64,7 +56,7 @@ pub fn init_logging() -> Result<(), anyhow::Error> {
 ///
 /// # Errors
 /// - If the log directory cannot be read
-fn cleanup_old_logs(log_dir: &PathBuf) -> Result<(), anyhow::Error> {
+fn cleanup_old_logs(log_dir: &Path) -> Result<(), anyhow::Error> {
     const MAX_LOG_FILES: usize = 7; // Keep 7 days worth of logs
 
     let mut log_files: Vec<_> = fs::read_dir(log_dir)?

@@ -11,7 +11,6 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::process;
 
 /// Suppress ALSA library warnings that are not relevant to the user.
 /// These warnings come from the cpal audio library and don't indicate actual errors.
@@ -668,7 +667,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
     };
     if let Some(helper) = helper {
         crate::app_dirs::make_private()?;
-        logging::init_logging()?;
+        let _log_guard = logging::init_logging()?;
         check_and_run_setup().await?;
         let config_data = load_config()?;
         return helper(&config_data);
@@ -731,19 +730,13 @@ pub async fn run() -> Result<(), anyhow::Error> {
             },
     }) = cli.command
     {
-        logging::init_logging()?;
+        let _log_guard = logging::init_logging()?;
         return commands::daemon::handle_daemon_run(model_id.clone(), idle_timeout_secs).await;
     }
 
     match &cli.command {
         Some(Commands::Logs { command: None }) => {
-            return match commands::handle_logs() {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    process::exit(1);
-                }
-            };
+            return commands::handle_logs();
         }
         Some(Commands::Logs {
             command: Some(LogsCommand::Path),
@@ -761,8 +754,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
         _ => {}
     }
 
-    // Initialize logging for all other commands
-    logging::init_logging()?;
+    // Initialize logging for all other commands; keep `_log_guard` alive until
+    // `run()` returns so buffered log records flush cleanly before process exit.
+    let _log_guard = logging::init_logging()?;
 
     // Check if setup is needed (version check or missing config)
     check_and_run_setup().await?;
@@ -900,7 +894,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 let err_msg = e.to_string();
                 if err_msg.contains("cancelled") || err_msg.contains("interrupted") {
                     // Silent exit - cliclack already showed "Operation cancelled"
-                    process::exit(0);
+                    return Ok(());
                 } else {
                     return Err(e);
                 }

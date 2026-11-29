@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Write stdin concurrently with reading stdout/stderr in bash processing actions, preventing pipe deadlocks on large transcripts, and stop the command and everything it started on timeout, cancellation, or a signal that ends ostt.
 - Return an error instead of silently overwriting all stored API keys when `~/.local/share/ostt/credentials` contains invalid TOML. Reading a key from such a file now also fails with that error instead of acting as if no key were saved.
 - Write `ostt.toml` updates atomically with 0600 permissions while preserving dotfiles symlinks, defer `umask(0o077)` until after `ostt completions install`, pass `--` to `notify-send`, redact `api_key` in `TranscriptionConfig` debug output, strip query strings from model download error logs, and choose a non-colliding XML delimiter if a transcript contains `</text>`.
+- Stop cloning the full recording PCM buffer on every UI frame (read only the trailing window), switch pause tracking to an atomic flag, support native `f32`/`i32`/`u16`/`i16` capture formats, pass `-nostdin` with atomic temp output to `ffmpeg`, map common encoder extensions (`libmp3lame`, `opus`, `pcm_*`), and fix recording history pruning to keep 10 UTC-timestamped files.
+- Keep `SIGUSR1` handled after removing `recording.pid` so a late hotkey tap cannot kill ostt during audio encoding or transcription, verify the target process on Linux before signaling, and only remove `recording.pid` when it belongs to the current PID.
+- Return `logging::init_logging`'s `WorkerGuard` to the caller instead of holding it in a `static` so buffered log lines flush cleanly on process exit.
 
 ## 0.0.35 - 2026-11-08
 

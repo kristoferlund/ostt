@@ -415,7 +415,7 @@ impl RecordingTui {
         }
 
         let last_samples_count =
-            std::cmp::min(self.sample_rate / 20, samples.len() as u32) as usize;
+            std::cmp::min(self.sample_rate / 20, samples.len() as u32).max(1) as usize;
         let recent_samples = &samples[samples.len() - last_samples_count..];
 
         let sum_of_squares: i64 = recent_samples.iter().map(|&x| (x as i64).pow(2)).sum();

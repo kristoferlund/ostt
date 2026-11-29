@@ -7,9 +7,12 @@ use anyhow::Result;
 use std::fs;
 use std::path::PathBuf;
 
+/// Maximum number of saved recordings retained in the recordings directory.
+const MAX_RECORDINGS: usize = 10;
+
 /// Cleans up old recordings to keep only the 10 most recent.
 pub fn prune_old_recordings() {
-    let mut recordings = match list_recording_files() {
+    let recordings = match list_recording_files() {
         Ok(recordings) => recordings,
         Err(err) => {
             tracing::warn!("Failed to list recordings for cleanup: {}", err);
@@ -17,10 +20,12 @@ pub fn prune_old_recordings() {
         }
     };
 
-    if recordings.len() >= 10 {
-        recordings.sort();
-        let oldest = &recordings[0];
+    prune_excess_files(&recordings, MAX_RECORDINGS);
+}
 
+fn prune_excess_files(sorted_oldest_first: &[PathBuf], max_keep: usize) {
+    let excess = sorted_oldest_first.len().saturating_sub(max_keep);
+    for oldest in &sorted_oldest_first[..excess] {
         if let Err(e) = fs::remove_file(oldest) {
             tracing::warn!("Failed to delete old recording: {}", e);
         } else {
@@ -53,4 +58,30 @@ fn list_recording_files() -> Result<Vec<PathBuf>> {
 
     recordings.sort();
     Ok(recordings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_excess_files_keeps_exact_limit_and_deletes_all_older_excess() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..13 {
+            let path = dir.path().join(format!("ostt-recording-{i:02}.mp3"));
+            fs::write(&path, b"audio").unwrap();
+            paths.push(path);
+        }
+
+        prune_excess_files(&paths, 10);
+
+        for (i, path) in paths.iter().enumerate() {
+            if i < 3 {
+                assert!(!path.exists(), "oldest recording {i} should be deleted");
+            } else {
+                assert!(path.exists(), "recent recording {i} should be kept");
+            }
+        }
+    }
 }

@@ -10,7 +10,7 @@ pub(crate) fn save_recording(
     tracing::debug!("Stopping recording and saving audio...");
 
     let extension = recording_file_extension(output_format);
-    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f");
     let filename = format!("ostt-recording-{timestamp}.{extension}");
     let filepath = recordings_dir()
         .context("failed to get recordings directory")?
@@ -34,10 +34,28 @@ pub(crate) fn save_recording(
 
 fn recording_file_extension(output_format: &str) -> &str {
     match output_format.split_whitespace().next().unwrap_or("mp3") {
-        "libopus" | "libvorbis" => "ogg",
+        "libmp3lame" => "mp3",
+        "opus" | "libopus" | "libvorbis" => "ogg",
         "flac" => "flac",
-        "aac" => "m4a",
-        "pcm_s16le" => "wav",
+        "aac" | "alac" => "m4a",
+        codec if codec.starts_with("pcm_") => "wav",
         codec => codec,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_file_extension_maps_common_ffmpeg_encoders() {
+        assert_eq!(recording_file_extension("mp3 -ab 16k"), "mp3");
+        assert_eq!(recording_file_extension("libmp3lame -q:a 2"), "mp3");
+        assert_eq!(recording_file_extension("opus -b:a 32k"), "ogg");
+        assert_eq!(recording_file_extension("libopus"), "ogg");
+        assert_eq!(recording_file_extension("pcm_s16le"), "wav");
+        assert_eq!(recording_file_extension("pcm_f32le"), "wav");
+        assert_eq!(recording_file_extension("aac"), "m4a");
+        assert_eq!(recording_file_extension("flac"), "flac");
     }
 }
