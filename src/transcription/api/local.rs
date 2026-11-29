@@ -4,7 +4,7 @@ use super::TranscriptionConfig;
 use crate::config::ModelOptionValue;
 use crate::transcription::engine::LocalTranscriptionConfig;
 use crate::transcription::{
-    daemon_client::{probe_daemon, request_transcription},
+    daemon_client::{probe_daemon, request_transcription, DaemonTranscriptionError},
     local_models::resolve_installed_model_path,
     model::{ModelOptionKind, ModelOptionSchema, ModelOptionSpec},
 };
@@ -64,11 +64,11 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    validate_local_audio_format(audio_path)?;
     let mut local_config = LocalTranscriptionConfig::default();
     apply_params(config, &mut local_config);
 
-    if let Some(text) = try_daemon_transcription(&config.model_id, audio_path, &local_config).await
+    if let Some(text) =
+        try_daemon_transcription(&config.model_id, audio_path, &local_config).await?
     {
         return Ok(text);
     }
@@ -78,9 +78,11 @@ pub(super) async fn transcribe(
         config.model_id
     );
     let model_path = resolve_installed_model_path(&config.model_id)?;
-    let audio_samples = load_audio_for_whisper(audio_path)?;
+    let audio_path = audio_path.to_path_buf();
 
     let text = tokio::task::spawn_blocking(move || {
+        validate_local_audio_format(&audio_path)?;
+        let audio_samples = load_audio_for_whisper(&audio_path)?;
         let model = crate::transcription::engine::load_model(&model_path)?;
         tracing::info!(
             "local transcription: backend active: {}",
@@ -117,13 +119,13 @@ async fn try_daemon_transcription(
     model_id: &str,
     audio_path: &Path,
     local_config: &LocalTranscriptionConfig,
-) -> Option<String> {
+) -> anyhow::Result<Option<String>> {
     let Some(info) = probe_daemon().await else {
         tracing::info!(
             "local transcription mode: in-process (daemon not running, selected model '{}')",
             model_id
         );
-        return None;
+        return Ok(None);
     };
     if info.model_id != model_id {
         tracing::info!(
@@ -131,21 +133,28 @@ async fn try_daemon_transcription(
             info.model_id,
             model_id
         );
-        return None;
+        return Ok(None);
     }
 
     tracing::info!("local transcription mode: daemon (model '{model_id}')");
-    match request_transcription(audio_path, local_config).await {
+    match request_transcription(model_id, audio_path, local_config).await {
         Ok(text) => {
             tracing::info!("local daemon transcription completed for model '{model_id}'");
-            Some(text)
+            Ok(Some(text))
         }
-        Err(err) => {
+        Err(DaemonTranscriptionError::Unavailable(err)) => {
             tracing::warn!(
-                "local daemon transcription failed for model '{model_id}', falling back in-process: {err}"
+                "local daemon unreachable for model '{model_id}', falling back in-process: {err}"
             );
-            None
+            Ok(None)
         }
+        Err(DaemonTranscriptionError::ModelMismatch(msg)) => {
+            tracing::info!(
+                "local daemon switched models concurrently ({msg}), falling back in-process"
+            );
+            Ok(None)
+        }
+        Err(DaemonTranscriptionError::Failed(err)) => Err(err),
     }
 }
 

@@ -78,25 +78,29 @@ impl HistoryManager {
     /// - If the database file cannot be opened
     /// - If table creation fails
     fn get_connection(&mut self) -> Result<&Connection> {
-        if self.connection.is_none() {
-            protect(&self.database_path)?;
-            let connection = Connection::open(&self.database_path)?;
-
-            connection.execute("PRAGMA foreign_keys = ON", [])?;
-
-            connection.execute(
-                "CREATE TABLE IF NOT EXISTS transcriptions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    text TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )",
-                [],
-            )?;
-
-            self.connection = Some(connection);
+        if let Some(ref conn) = self.connection {
+            return Ok(conn);
         }
 
-        Ok(self.connection.as_ref().unwrap())
+        protect(&self.database_path)?;
+        let connection = Connection::open(&self.database_path)?;
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        connection.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS transcriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )",
+            [],
+        )?;
+
+        Ok(self.connection.insert(connection))
     }
 
     /// Saves a new transcription to the history database.
@@ -131,29 +135,31 @@ impl HistoryManager {
         let connection = self.get_connection()?;
 
         let mut statement = connection
-            .prepare("SELECT id, text, created_at FROM transcriptions ORDER BY created_at DESC")?;
+            .prepare("SELECT id, text, created_at FROM transcriptions ORDER BY id DESC")?;
 
-        let entries = statement
-            .query_map([], |row| {
-                let id = row.get::<_, i64>(0)?;
-                let text = row.get::<_, String>(1)?;
-                let timestamp_str = row.get::<_, String>(2)?;
-
-                let created_at = DateTime::parse_from_rfc3339(&timestamp_str)
-                    .map(|dt| dt.with_timezone(&Local))
-                    .map_err(|_| {
-                        rusqlite::Error::InvalidParameterName(
-                            "Invalid timestamp format".to_string(),
-                        )
-                    })?;
-
-                Ok(TranscriptionEntry {
+        let mut entries = Vec::new();
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, text, timestamp_str) = row?;
+            match DateTime::parse_from_rfc3339(&timestamp_str) {
+                Ok(dt) => entries.push(TranscriptionEntry {
                     id,
                     text,
-                    created_at,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+                    created_at: dt.with_timezone(&Local),
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping history row {id} with invalid timestamp '{timestamp_str}': {err}"
+                    );
+                }
+            }
+        }
 
         Ok(entries)
     }
@@ -174,7 +180,7 @@ impl HistoryManager {
         let offset = index.saturating_sub(1);
 
         let mut statement = connection.prepare(
-            "SELECT id, text, created_at FROM transcriptions ORDER BY created_at DESC LIMIT 1 OFFSET ?1",
+            "SELECT id, text, created_at FROM transcriptions ORDER BY id DESC LIMIT 1 OFFSET ?1",
         )?;
 
         let entry = statement
@@ -293,5 +299,38 @@ mod tests {
         assert_eq!(mode(&data), 0o700);
         assert_eq!(mode(&database), 0o600);
         assert_eq!(mode(&journal), 0o600);
+    }
+
+    #[test]
+    fn history_orders_by_id_across_dst_fallback_and_skips_corrupt_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("ostt");
+        let mut history = HistoryManager::new(&data).unwrap();
+        let conn = history.get_connection().unwrap();
+        // Simulate DST fall-back where the newer row has a lexicographically
+        // smaller local timestamp string, plus a corrupt row in the middle.
+        conn.execute(
+            "INSERT INTO transcriptions (text, created_at) VALUES (?1, ?2)",
+            params!["first before dst", "2026-10-25T02:30:00+02:00"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transcriptions (text, created_at) VALUES (?1, ?2)",
+            params!["corrupt", "not-a-timestamp"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transcriptions (text, created_at) VALUES (?1, ?2)",
+            params!["second after dst", "2026-10-25T02:00:00+01:00"],
+        )
+        .unwrap();
+
+        let all = history.get_all_transcriptions().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].text, "second after dst");
+        assert_eq!(all[1].text, "first before dst");
+
+        let latest = history.get_transcription_by_index(1).unwrap().unwrap();
+        assert_eq!(latest.text, "second after dst");
     }
 }

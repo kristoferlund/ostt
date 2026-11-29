@@ -17,7 +17,10 @@ use tokio::time::{sleep, timeout};
 
 use crate::transcription::engine::LocalTranscriptionConfig;
 
-use super::local_models::daemon_socket_path;
+use super::local_models::{daemon_pid_path, daemon_socket_path};
+
+/// Upper bound on a daemon response frame (16 MiB).
+const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 // ── Protocol types ────────────────────────────────────────────────────────────
 
@@ -27,9 +30,18 @@ enum Request<'a> {
     Ping,
     Transcribe {
         audio_path: &'a str,
+        expected_model_id: &'a str,
         config: &'a LocalTranscriptionConfig,
     },
     Shutdown,
+}
+
+/// Distinguishes transport/model-mismatch errors (safe to fall back in-process)
+/// from actual daemon inference failures or timeouts (should surface directly).
+pub enum DaemonTranscriptionError {
+    Unavailable(anyhow::Error),
+    ModelMismatch(String),
+    Failed(anyhow::Error),
 }
 
 #[derive(Deserialize)]
@@ -111,7 +123,6 @@ pub async fn ensure_daemon(model_id: &str, idle_timeout_secs: Option<u64>) -> an
             info.model_id
         );
         let _ = shutdown_daemon().await;
-        sleep(Duration::from_millis(500)).await;
     }
 
     spawn_daemon_process(model_id, idle_timeout_secs)?;
@@ -120,40 +131,54 @@ pub async fn ensure_daemon(model_id: &str, idle_timeout_secs: Option<u64>) -> an
 
 /// Send a transcription request to a running daemon.
 ///
-/// The daemon must already be loaded with the correct model. Returns the raw
-/// transcription text (before hallucination filtering).
+/// Passes `expected_model_id` so a concurrent model switch cannot silently
+/// transcribe with the wrong model.
 pub async fn request_transcription(
+    model_id: &str,
     audio_path: &Path,
     config: &LocalTranscriptionConfig,
-) -> anyhow::Result<String> {
-    let audio_path_str = audio_path
-        .to_str()
-        .ok_or_else(|| anyhow!("audio path is not valid UTF-8"))?;
+) -> Result<String, DaemonTranscriptionError> {
+    let audio_path_str = audio_path.to_str().ok_or_else(|| {
+        DaemonTranscriptionError::Failed(anyhow!("audio path is not valid UTF-8"))
+    })?;
     let mut stream = UnixStream::connect(daemon_socket_path())
         .await
-        .context("could not connect to daemon socket")?;
+        .context("could not connect to daemon socket")
+        .map_err(DaemonTranscriptionError::Unavailable)?;
     let resp = timeout(
         Duration::from_secs(120),
         send(
             &mut stream,
             &Request::Transcribe {
                 audio_path: audio_path_str,
+                expected_model_id: model_id,
                 config,
             },
         ),
     )
     .await
-    .context("daemon transcription timed out")?
-    .ok_or_else(|| anyhow!("daemon returned null response"))?;
+    .map_err(|_| DaemonTranscriptionError::Failed(anyhow!("daemon transcription timed out")))?
+    .ok_or_else(|| {
+        DaemonTranscriptionError::Unavailable(anyhow!("daemon closed connection unexpectedly"))
+    })?;
     if resp.ok {
         Ok(resp.text.unwrap_or_default())
     } else {
-        Err(anyhow!(resp.error.unwrap_or_else(|| "daemon error".into())))
+        let message = resp.error.unwrap_or_else(|| "daemon error".into());
+        if message.starts_with("model mismatch:") {
+            Err(DaemonTranscriptionError::ModelMismatch(message))
+        } else {
+            Err(DaemonTranscriptionError::Failed(anyhow!(message)))
+        }
     }
 }
 
-/// Ask the daemon to shut down gracefully. Ignores errors (daemon may not be running).
+/// Ask the daemon to shut down gracefully and wait for its process to exit.
+/// Ignores errors if the daemon is not running.
 pub async fn shutdown_daemon() -> anyhow::Result<()> {
+    let pid = std::fs::read_to_string(daemon_pid_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
     let Ok(mut stream) = UnixStream::connect(daemon_socket_path()).await else {
         return Ok(());
     };
@@ -162,7 +187,34 @@ pub async fn shutdown_daemon() -> anyhow::Result<()> {
         send(&mut stream, &Request::Shutdown),
     )
     .await;
+    drop(stream);
+
+    if let Some(pid) = pid {
+        wait_for_pid_exit(pid, Duration::from_secs(5)).await;
+    } else {
+        sleep(Duration::from_millis(200)).await;
+    }
     Ok(())
+}
+
+async fn wait_for_pid_exit(pid: u32, max_wait: Duration) {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < max_wait {
+        if !pid_is_alive(pid) {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|p| unsafe { libc::kill(p, 0) == 0 })
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    false
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
@@ -217,6 +269,10 @@ async fn send<'a>(stream: &mut UnixStream, req: &Request<'a>) -> Option<Response
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await.ok()?;
     let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_RESPONSE_FRAME_BYTES {
+        tracing::warn!("daemon response frame too large: {len} bytes");
+        return None;
+    }
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await.ok()?;
     serde_json::from_slice(&buf).ok()

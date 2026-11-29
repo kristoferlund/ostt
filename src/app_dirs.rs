@@ -243,18 +243,28 @@ pub(crate) fn runtime_dir() -> PathBuf {
         return PathBuf::from(xdg).join("ostt");
     }
 
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| {
-            home_dir()
-                .and_then(|home| {
-                    home.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .unwrap_or_else(|| "unknown".to_string())
-        });
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("ostt-{euid}"))
+    }
 
-    std::env::temp_dir().join(format!("ostt-{user}"))
+    #[cfg(not(unix))]
+    {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| {
+                home_dir()
+                    .and_then(|home| {
+                        home.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| "unknown".to_string())
+            });
+
+        std::env::temp_dir().join(format!("ostt-{user}"))
+    }
 }
 
 /// Returns the active recorder PID file path.
