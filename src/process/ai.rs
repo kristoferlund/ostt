@@ -559,6 +559,7 @@ mod tests {
             [
                 "run",
                 "--standalone",
+                "--archived",
                 "--agent",
                 "ostt",
                 "--model",
@@ -604,6 +605,7 @@ mod tests {
                 "{id} lost {expected:?}: {command:?}"
             );
         };
+        check("claude-code", &["--safe-mode"]);
         check("claude-code", &["--tools", ""]);
         check(
             "claude-code",
@@ -615,24 +617,34 @@ mod tests {
         );
         check("codex-cli", &["--sandbox", "read-only"]);
         check("codex-cli", &["--disable", "shell_tool"]);
+        check("codex-cli", &["--disable", "code_mode_host"]);
         check("codex-cli", &["--ignore-user-config"]);
-        check("opencode", &["--standalone", "--agent", "ostt"]);
+        check(
+            "opencode",
+            &["--standalone", "--archived", "--agent", "ostt"],
+        );
         assert!(agent("opencode").env["OPENCODE_CONFIG_CONTENT"]
             .contains(r#"{"action":"*","resource":"*","effect":"deny"}"#));
+        check("gemini-cli", &["--extensions", "none"]);
         check("gemini-cli", &["--policy", "{workdir}/ostt-policy.toml"]);
         let policy = &agent("gemini-cli").files["ostt-policy.toml"];
         assert!(policy.contains(r#"toolName = "*""#) && policy.contains(r#"mcpName = "*""#));
-        check("pi", &["--no-tools"]);
+        check("pi", &["--no-tools", "--exclude-tools", "*"]);
         check("pi", &["--no-mcp"]);
+        check("pi", &["--offline"]);
         check("oh-my-pi", &["--no-tools"]);
+        check("oh-my-pi", &["--no-context-files", "--no-pty"]);
         check("oh-my-pi", &["--config", "{workdir}/ostt.yml"]);
         assert!(agent("oh-my-pi").files["ostt.yml"].contains("enableProjectConfig: false"));
         check("hermes", &["-t", "bot_room"]);
+        check("hermes", &["--max-turns", "1"]);
+        assert!(!agent("copilot").prompt_in_args());
         check("copilot", &["--available-tools=ask_user", "--no-ask-user"]);
         for kind in ["shell", "write", "read", "url", "memory"] {
             check("copilot", &[&format!("--deny-tool={kind}")]);
         }
         check("copilot", &["--disable-builtin-mcps"]);
+        check("copilot", &["--disallow-temp-dir"]);
         check("grok", &["--deny", "*"]);
         check("grok", &["--sandbox", "strict"]);
         check("cursor", &["--mode", "ask"]);
@@ -847,19 +859,25 @@ mod tests {
     #[tokio::test]
     async fn prompt_too_long_for_an_argument_names_the_agent() {
         let messages = vec![msg(InputRole::User, &"word ".repeat(30_000))];
+        let arg_agent = spec(
+            r#"
+            name = "Arg Agent"
+            command = ["arg-agent", "-p", "{prompt}", "--model", "{model}"]
+            "#,
+        );
         let err = execute_ai_action(
-            &agent("copilot"),
+            &arg_agent,
             "m",
             &messages,
             RunOptions {
-                tool_binary: Some("/nonexistent/copilot"),
+                tool_binary: Some("/nonexistent/arg-agent"),
                 ..RunOptions::default()
             },
         )
         .await
         .unwrap_err()
         .to_string();
-        assert!(err.contains("too long for GitHub Copilot"), "{err}");
+        assert!(err.contains("too long for Arg Agent"), "{err}");
     }
 
     #[test]

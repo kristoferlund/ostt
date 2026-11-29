@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt paste` subcommand: reads text from stdin and pastes into the focused app using `[output.paste]` (for integrations such as `ostt-omarchy` that verify window focus before pasting).
 - `ostt model current --format json` outputs `{ model, provider, model_id, local }`, and `ostt model current` now exits non-zero when no model is selected.
 
+### Changed
+
+- Updated built-in AI processing agent configurations for current CLIs: GitHub Copilot now reads prompts from stdin with `-s` (eliminating `/proc` prompt exposure and enabling Copilot in integrations like `ostt-omarchy`) and adds `--disallow-temp-dir`, `--disable-client-telemetry`, and `--sync-session=off`; Claude Code adds `--safe-mode` and `--no-chrome` (skipping hooks, plugins, skills, and `CLAUDE.md` while preserving OAuth); Codex disables additional default-on 0.170 features including `code_mode_host`, external/in-app browser, remote plugins, and skill discovery; OpenCode adds `--archived`; Gemini CLI adds `--extensions none` and dynamic model discovery via `--list-models`; Pi adds `--exclude-tools *` and `--offline`; Oh My Pi adds `--no-context-files` and `--no-pty`; Hermes adds `--max-turns 1`.
+
 ### Fixed
 
 - Verify local model SHA-256 checksums before moving downloads into place and delete mismatches immediately; reject remote registry entries with unsafe IDs, non-HTTPS URLs, or missing checksums.

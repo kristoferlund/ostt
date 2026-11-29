@@ -252,7 +252,8 @@ mod tests {
 
     /// The Omarchy plugin offers only agents that read the prompt from stdin,
     /// because a prompt in the arguments is readable by other local users.
-    /// The flag must match where each built-in agent really takes it.
+    /// Every built-in agent should read from stdin, while custom agents using
+    /// `{prompt}` must be flagged.
     #[test]
     fn prompt_in_args_marks_the_argument_agents() {
         let agents = builtin_agents();
@@ -261,11 +262,26 @@ mod tests {
             .filter(|(_, spec)| spec.prompt_in_args())
             .map(|(id, _)| id.as_str())
             .collect();
-        assert_eq!(in_args, ["copilot"]);
+        assert!(
+            in_args.is_empty(),
+            "built-in agents should pass prompts on stdin, found: {in_args:?}"
+        );
+
+        let raw: IndexMap<String, toml::Value> = toml::from_str(
+            r#"
+            [arg-agent]
+            name = "Arg"
+            command = ["tool", "-p", "{prompt}", "--model", "{model}"]
+            "#,
+        )
+        .unwrap();
+        let user = parse_user_agents(raw);
+        assert!(user.resolve("arg-agent").unwrap().prompt_in_args());
     }
 
-    /// Grok and Cursor print their models among headers and descriptions;
-    /// the setup must offer only the ids, which are what --model takes.
+    /// Grok, Cursor, and Gemini print their models among headers and
+    /// descriptions; the setup must offer only the ids, which are what
+    /// --model takes.
     #[test]
     fn models_are_picked_out_of_the_agents_listings() {
         let agents = builtin_agents();
@@ -280,6 +296,14 @@ mod tests {
         assert_eq!(
             agents["cursor"].parse_models(cursor),
             ["auto", "gpt-5.3-codex", "sonnet-4.5-thinking"]
+        );
+        let gemini = "Available Gemini Models:\n\n\
+                      auto (Auto)\n  Description:   Let Gemini CLI decide\n  Context limit: 1,048,576\n\n\
+                      gemini-3.5-flash (gemini-3.5-flash)\n  Context limit: 1,048,576\n\n\
+                      gemini-3.1-flash-lite (gemini-3.1-flash-lite)\n";
+        assert_eq!(
+            agents["gemini-cli"].parse_models(gemini),
+            ["auto", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
         );
         // Without a pattern, as for OpenCode, every non-empty line is a model.
         assert_eq!(
