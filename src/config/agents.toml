@@ -42,31 +42,35 @@
 # installed) and their official documentation.
 #
 # Not included: Crush, whose `crush run` approves every tool and has no way to
-# switch off all MCP servers without also dropping the user's credentials; and
-# Muse Code, which has no official documentation of its headless mode.
+# switch off all MCP servers without also dropping the user's credentials;
+# fx (Vercel Labs, checked against v0.0.18 docs and source), whose `fx ask`
+# rejects `--profile` and has no flag or `--config`/`.fx.json` override to
+# disable tools or MCP servers without pointing `FX_HOME` at an empty folder
+# (which drops saved `~/.fx/` credentials); and Muse Code, which has no
+# official documentation of its headless mode.
 
-# Ran it with 2.1.309: text, image, and a touch/read attempt that found no
-# tools. `--tools ""` removes every built-in tool; the empty strict MCP config
-# removes MCP servers.
+# Ran it with 2.1.328: text, image, and a touch/read attempt that found no
+# tools (`"tools":[]`). `--tools ""` removes every built-in tool; the empty
+# strict MCP config removes MCP servers; `--safe-mode` disables user
+# CLAUDE.md, hooks, plugins, skills, and MCP while keeping OAuth/keychain auth
+# (unlike `--bare`, which drops OAuth).
 [claude-code]
 name = "Claude Code"
 format = "claude-stream-json"
 command = [
   "claude", "-p", "--model", "{model}", "--no-session-persistence",
+  "--safe-mode", "--no-chrome",
   "--tools", "", "--mcp-config", '{"mcpServers":{}}', "--strict-mcp-config",
   "--disable-slash-commands",
   "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 ]
 models = ["haiku", "sonnet", "opus"]
 
-# Ran it with 0.163.0: text, image, and a touch/read attempt with no shell or
-# file tool available. Codex has no single switch for tools, so each feature
-# that provides one is disabled. What the model is still offered (from the
-# request in Codex's trace log): `exec`, JavaScript in an isolate with no file
-# system or network whose nested tools are apply_patch, stopped by the
-# read-only sandbox, MCP resources, of which `--ignore-user-config` leaves
-# none, and the clock; sub-agents with these same settings; and asking the
-# user, which `exec` mode cannot do.
+# Ran it with 0.170.0: text, image, and a touch/read attempt with no shell or
+# file tool available. Codex has no single switch for tools, so each default-on
+# feature that provides one is disabled, including `code_mode_host` (failing
+# closed on the isolated JS exec mode), the external/in-app browser features,
+# remote plugins, and skill discovery/install.
 [codex-cli]
 name = "Codex"
 command = [
@@ -74,39 +78,49 @@ command = [
   "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only",
   "--disable", "shell_tool", "--disable", "unified_exec",
   "--disable", "view_image", "--disable", "apps", "--disable", "plugins",
-  "--disable", "multi_agent", "--disable", "goals",
+  "--disable", "remote_plugin", "--disable", "multi_agent", "--disable", "goals",
   "--disable", "image_generation", "--disable", "browser_use",
-  "--disable", "computer_use", "--disable", "hooks", "--disable", "sleep_tool",
+  "--disable", "browser_use_external", "--disable", "browser_use_full_cdp_access",
+  "--disable", "in_app_browser", "--disable", "computer_use",
+  "--disable", "in_app_local_automation", "--disable", "hooks",
+  "--disable", "sleep_tool", "--disable", "skill_search",
+  "--disable", "skill_mcp_dependency_install", "--disable", "code_mode_host",
+  "--disable", "daemon_auto_start",
   "-c", 'web_search="disabled"',
   "--model", "{model}",
 ]
 # --image takes several values, so the path is joined to the flag.
 image_args = ["--image={image}"]
 
-# Ran it with 2.1.3: text, image, and a touch attempt refused for lack of
+# Ran it with 2.3.2: text, image, and a touch/read attempt refused for lack of
 # tools. The agent defined in OPENCODE_CONFIG_CONTENT denies every permission;
-# `--standalone` makes run read it instead of using a running OpenCode server.
+# `--standalone` makes run read it instead of using a running OpenCode server,
+# and `--archived` keeps one-shot runs out of session lists.
 [opencode]
 name = "OpenCode"
-command = ["opencode", "run", "--standalone", "--agent", "ostt", "--model", "{model}"]
+command = ["opencode", "run", "--standalone", "--archived", "--agent", "ostt", "--model", "{model}"]
 image_args = ["--file={image}"]
 models_command = ["opencode", "models"]
 env = { OPENCODE_CONFIG_CONTENT = '{"agents":{"ostt":{"mode":"primary","description":"Processes dictation without tools","permissions":[{"action":"*","resource":"*","effect":"deny"}]}}}' }
 
-# Ran it with 0.65.0: text, image, and touch/read/fetch attempts with no tool
-# calls made. The policy denies every tool and MCP tool. The CLI reads an
-# `@path` in the prompt itself, not through a tool, so the image still works;
-# it must be inside the working directory, where ostt puts it. An `@path` in
-# the dictated text is read the same way, but only inside that directory,
-# which holds just the policy and the image (checked: `@/etc/hostname` was
-# not read).
+# Ran it with 0.69.0: text, touch/read attempts with no tool calls allowed,
+# and `--list-models` (images verified on 0.65.0). The policy denies every
+# tool and MCP tool, and `--extensions none` skips loading installed
+# extensions. The CLI reads an `@path` in the prompt itself, not through a
+# tool, so the image still works; it must be inside the working directory,
+# where ostt puts it. An `@path` in the dictated text is read the same way,
+# but only inside that directory, which holds just the policy and the image
+# (checked: `@/etc/hostname` was not read).
 [gemini-cli]
 name = "Gemini CLI"
 command = [
   "gemini", "--skip-trust", "-m", "{model}",
+  "--extensions", "none",
   "--policy", "{workdir}/ostt-policy.toml", "-o", "text", "-p", "",
 ]
 image_prompt = "@{image}"
+models_command = ["gemini", "--list-models"]
+models_pattern = '^(\S+) \('
 
 [gemini-cli.files]
 "ostt-policy.toml" = '''
@@ -122,26 +136,29 @@ decision = "deny"
 priority = 999
 '''
 
-# Ran it with 1.4.0 against a mock provider: the request declared no tools
-# and a forced tool call was refused; the image arrived as an image part.
-# `--no-tools` removes built-in, extension and MCP tools.
+# Ran it with 1.4.0 against a mock provider; added `--exclude-tools *` and
+# `--offline` checked against 1.5.2 CLI --help and docs. `--no-tools` removes
+# built-in, extension and MCP tools, `--exclude-tools *` denies all tool
+# patterns including MCP, and `--offline` skips startup network operations.
 [pi]
 name = "Pi"
 command = [
-  "pi", "-p", "--no-session", "--no-tools", "--no-extensions", "--no-mcp",
-  "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
-  "--no-approve", "--model", "{model}",
+  "pi", "-p", "--no-session", "--no-tools", "--exclude-tools", "*",
+  "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
+  "--no-themes", "--no-context-files", "--no-approve", "--offline",
+  "--model", "{model}",
 ]
 image_args = ["@{image}"]
 
-# Ran it with 18.12.6 against a mock provider, as for Pi. `--no-tools` keeps
-# MCP tools, so the config overlay turns off MCP and every source of
-# extensions and context.
+# Ran it with 18.12.6 against a mock provider; added `--no-context-files` and
+# `--no-pty` checked against 19.0.0 CLI --help. `--no-tools` keeps MCP tools,
+# so the config overlay turns off MCP and every source of extensions and
+# context.
 [oh-my-pi]
 name = "Oh My Pi"
 command = [
   "omp", "-p", "--no-session", "--no-tools", "--no-lsp", "--no-extensions",
-  "--no-skills", "--no-rules", "--no-title",
+  "--no-skills", "--no-rules", "--no-context-files", "--no-pty", "--no-title",
   "--config", "{workdir}/ostt.yml", "--model", "{model}",
 ]
 image_args = ["@{image}"]
@@ -153,33 +170,33 @@ mcp:
 disabledProviders: [native, omp-plugins, claude, agent-plugins, codex, agents, claude-plugins, gemini, opencode, cursor, windsurf, cline, github, vscode, agents-md, claude-md, custom-context, mcp-json, ssh-json, builtin-defaults]
 '''
 
-# Ran it with 0.21.3: text, and a touch attempt that found no tools. The
-# bot_room toolset has no tools and keeps MCP servers out. Images are left out:
-# whether Hermes sends one to the model depends on the user's Hermes config,
-# and otherwise it is silently replaced by a description.
+# Ran it with 0.21.3: text, `--max-turns 1`, and a touch attempt that found no
+# tools. The bot_room toolset has no tools and keeps MCP servers out (unlike
+# `--safe-mode`, it preserves custom providers in ~/.hermes/config.yaml).
+# Images are left out: whether Hermes sends one to the model depends on the
+# user's Hermes config, and otherwise it is silently replaced by a description.
 [hermes]
 name = "Hermes"
 command = [
   "hermes", "chat", "-Q", "--query-file", "-", "-t", "bot_room",
-  "--ignore-rules", "--source", "tool", "-m", "{model}",
+  "--ignore-rules", "--max-turns", "1", "--source", "tool", "-m", "{model}",
 ]
 
-# Ran it with 1.0.103: text, image, and a touch/read attempt that found no
-# tools; checked against the docs (docs.github.com Copilot CLI reference and
-# "Allowing tools"). `--available-tools` leaves the model only the listed tools
-# ("won't be able to use it at all" otherwise), and the only one listed,
-# ask_user, is then disabled. Deny rules cover the rest and win over
-# `--allow-all-tools`, which non-interactive mode requires. The prompt is an
-# argument: Copilot reads a piped prompt only without -p, and then -s is
-# refused, so its answer comes after a list of the disabled tools.
+# Ran it with 1.0.114: text on stdin, image, `--model auto`, and a touch/read
+# attempt that found no tools; checked against Copilot CLI `--help`.
+# `--available-tools` leaves the model only ask_user, which `--no-ask-user`
+# disables; deny rules cover the rest and win over `--allow-all-tools`, which
+# non-interactive mode requires. Since 1.0.114, piped stdin works directly
+# with `-s` (no `-p {prompt}` argument needed).
 [copilot]
 name = "GitHub Copilot"
 command = [
-  "copilot", "-p", "{prompt}", "-s", "--model", "{model}",
+  "copilot", "-s", "--model", "{model}",
   "--available-tools=ask_user", "--no-ask-user", "--allow-all-tools",
   "--deny-tool=shell", "--deny-tool=write", "--deny-tool=read",
   "--deny-tool=url", "--deny-tool=memory",
   "--disable-builtin-mcps", "--no-custom-instructions", "--no-auto-update",
+  "--disallow-temp-dir", "--disable-client-telemetry", "--sync-session=off",
 ]
 image_args = ["--attachment={image}"]
 
@@ -198,7 +215,7 @@ command = [
 models_command = ["grok", "models"]
 models_pattern = '^\s+[*-] (\S+)'
 
-# Ran it (2026.10.22), and checked against cursor.com/docs/cli (headless,
+# Ran it (2026.11.11), and checked against cursor.com/docs/cli (headless,
 # permissions, parameters). It validates the project config, so `allow` must
 # be present. With -p and no prompt argument it reads the prompt from stdin.
 # Without --force nothing is applied; ask mode is
