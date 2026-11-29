@@ -229,7 +229,7 @@ fn build_terminal_args_for_platform(
             }
 
             let shell_cmd = format!(
-                "source ~/.bash_profile 2>/dev/null || source ~/.zprofile 2>/dev/null || source ~/.profile 2>/dev/null; clear; exec env {} {}",
+                "source ~/.bash_profile 2>/dev/null || source ~/.profile 2>/dev/null; clear; exec env {} -- {}",
                 shell_env_assignments(),
                 ostt_cmd
             );
@@ -304,6 +304,8 @@ fn build_terminal_args_for_platform(
                 binary.to_string(),
                 "--class".to_string(),
                 "ostt-popup".to_string(),
+                "--title".to_string(),
+                "ostt".to_string(),
             ];
             args.extend(["-e".to_string(), ostt_bin.to_string()]);
             args.extend(ostt_args.iter().cloned());
@@ -314,6 +316,8 @@ fn build_terminal_args_for_platform(
                 binary.to_string(),
                 "--app-id".to_string(),
                 "ostt-popup".to_string(),
+                "--title".to_string(),
+                "ostt".to_string(),
                 format!("--window-size-chars={}x{}", config.width, config.height),
             ];
             args.push(ostt_bin.to_string());
@@ -323,6 +327,8 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::Konsole => {
             let mut args = vec![
                 binary.to_string(),
+                "-p".to_string(),
+                "tabtitle=ostt".to_string(),
                 "-p".to_string(),
                 format!("TerminalColumns={}", config.width),
                 "-p".to_string(),
@@ -336,6 +342,7 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::GnomeTerminal => {
             let mut args = vec![
                 binary.to_string(),
+                "--title=ostt".to_string(),
                 format!(
                     "--geometry={}x{}+{}+{}",
                     config.width, config.height, config.x, config.y
@@ -349,6 +356,7 @@ fn build_terminal_args_for_platform(
         TerminalEmulator::Xfce4Terminal => {
             let mut args = vec![
                 binary.to_string(),
+                "--title=ostt".to_string(),
                 format!("--geometry={}x{}", config.width, config.height),
                 "-e".to_string(),
             ];
@@ -481,7 +489,7 @@ mod tests {
             .windows(3)
             .any(|args| args == ["-e", "/bin/bash", "-c"]));
         assert!(args.last().is_some_and(
-            |arg| arg.contains("exec env OSTT_POPUP=1 '/usr/local/bin/ostt' '--paste'")
+            |arg| arg.contains("exec env OSTT_POPUP=1 -- '/usr/local/bin/ostt' '--paste'")
         ));
     }
 
@@ -505,7 +513,7 @@ mod tests {
             .any(|args| args == ["-e", "/bin/bash", "-c"]));
         assert!(args
             .last()
-            .is_some_and(|arg| arg.contains("exec env OSTT_POPUP=1 'ostt' '-c'")));
+            .is_some_and(|arg| arg.contains("exec env OSTT_POPUP=1 -- 'ostt' '-c'")));
     }
 
     #[test]

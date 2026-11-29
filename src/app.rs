@@ -232,7 +232,7 @@ enum Commands {
     /// Replay a previous recording using system audio player
     ///
     /// Play back the audio of a previous recording without transcribing.
-    /// Uses afplay (macOS) or aplay (Linux).
+    /// Uses open (macOS) or mpv/cvlc/ffplay/paplay/xdg-open (Linux).
     #[command(visible_alias = "rp")]
     Replay {
         /// Recording index (1 = most recent, 2 = second most recent, etc.)
@@ -391,11 +391,18 @@ enum Commands {
         command: Option<CompletionsCommand>,
     },
 
+    /// Paste text read from stdin into the focused application
+    ///
+    /// Uses `[output.paste]` from ostt.toml (paste_key, clipboard restore, and
+    /// Wayland/X11/macOS paste backend). Intended for integrations that check
+    /// window focus before pasting.
+    Paste,
+
     /// Manage the local model daemon
     ///
-    /// The daemon keeps a local Whisper model loaded in memory so transcriptions
-    /// start instantly instead of reloading the model on every call. It always
-    /// serves the currently active model (configured with `ostt model`).
+    /// The daemon keeps a local model (Whisper or Parakeet) loaded in memory so
+    /// transcriptions start instantly instead of reloading the model on every call.
+    /// It always serves the currently active model (configured with `ostt model`).
     ///
     /// Examples:
     ///   ostt daemon start            # start the daemon for the active model
@@ -426,7 +433,11 @@ enum ModelCommand {
         format: ListFormat,
     },
     /// Show the currently selected transcription model
-    Current,
+    Current {
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ListFormat::Table)]
+        format: ListFormat,
+    },
     /// List supported transcription params for a transcription model
     Params {
         /// Model to inspect. Defaults to the currently selected model.
@@ -778,11 +789,11 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     attach,
                     model,
                 }) => (
-                    clipboard,
-                    paste,
-                    output,
-                    process,
-                    attach,
+                    clipboard || cli.clipboard,
+                    paste || cli.paste,
+                    output.or(cli.output),
+                    process.or(cli.process),
+                    attach.or(cli.attach),
                     model.or(cli.model),
                 ),
                 None => (
@@ -907,7 +918,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 installed,
                 format,
             }) => commands::model::handle_model_list(provider, installed, format.is_json()).await?,
-            Some(ModelCommand::Current) => commands::model::handle_model_current()?,
+            Some(ModelCommand::Current { format }) => {
+                commands::model::handle_model_current(format.is_json())?
+            }
             Some(ModelCommand::Params { model, format }) => {
                 commands::model::handle_model_params(model, format.is_json())?
             }
@@ -952,11 +965,11 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 commands::agent::handle_agent_models(&config_data, &id).await?
             }
         },
-        Some(Commands::Config { command }) => match command {
-            None => commands::handle_config()?,
-            Some(ConfigCommand::Path) => commands::config::handle_config_path()?,
-            Some(ConfigCommand::ListDevices) => commands::handle_list_devices()?,
-        },
+        Some(Commands::Config {
+            command: Some(ConfigCommand::ListDevices),
+        }) => commands::handle_list_devices()?,
+        Some(Commands::Config { .. }) => unreachable!("handled before logging setup"),
+        Some(Commands::Paste) => crate::paste::handle_paste_command(&config_data.output.paste)?,
         Some(Commands::Process {
             index_or_action,
             action,

@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Cloud model: ElevenLabs `scribe_v3`, the successor to Scribe v2. It takes every Scribe v2 param, plus `numbers_format` (`digits` or `words`) and `secondary_language_codes` for audio with more than one language, which needs `language_code` set. Scribe v2 stays available, now labelled as the previous generation, and no default changes.
+- `ostt paste` subcommand: reads text from stdin and pastes into the focused app using `[output.paste]` (for integrations such as `ostt-omarchy` that verify window focus before pasting).
+- `ostt model current --format json` outputs `{ model, provider, model_id, local }`, and `ostt model current` now exits non-zero when no model is selected.
 
 ### Fixed
 
@@ -21,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop cloning the full recording PCM buffer on every UI frame (read only the trailing window), switch pause tracking to an atomic flag, support native `f32`/`i32`/`u16`/`i16` capture formats, pass `-nostdin` with atomic temp output to `ffmpeg`, map common encoder extensions (`libmp3lame`, `opus`, `pcm_*`), and fix recording history pruning to keep 10 UTC-timestamped files.
 - Keep `SIGUSR1` handled after removing `recording.pid` so a late hotkey tap cannot kill ostt during audio encoding or transcription, verify the target process on Linux before signaling, and only remove `recording.pid` when it belongs to the current PID.
 - Return `logging::init_logging`'s `WorkerGuard` to the caller instead of holding it in a `static` so buffered log lines flush cleanly on process exit.
+- Emit Linux `evdev` numeric keycode pairs for `ydotool` 1.x (fixing GNOME Wayland auto-paste, #88), advertise standard UTF-8 MIME types in `wl-copy` (fixing non-ASCII paste in XWayland/Chromium/GTK), avoid corrupting image/binary clipboards during paste restore, preserve trailing newlines on restore, fix Hyprland focus-wait early return on transient unfocused state, and set `--title ostt` across all popup terminals.
+- Merge top-level flags before `ostt record` (e.g. `ostt -c record`) instead of dropping them, and update `replay`/`daemon` CLI help text.
 
 ## 0.0.35 - 2026-11-08
 
