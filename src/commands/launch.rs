@@ -229,7 +229,7 @@ fn build_terminal_args_for_platform(
             }
 
             let shell_cmd = format!(
-                "source ~/.bash_profile 2>/dev/null || source ~/.profile 2>/dev/null; clear; exec env {} -- {}",
+                "source ~/.bash_profile 2>/dev/null || source ~/.zprofile 2>/dev/null || source ~/.profile 2>/dev/null; clear; exec env {} {}",
                 shell_env_assignments(),
                 ostt_cmd
             );
@@ -489,7 +489,7 @@ mod tests {
             .windows(3)
             .any(|args| args == ["-e", "/bin/bash", "-c"]));
         assert!(args.last().is_some_and(
-            |arg| arg.contains("exec env OSTT_POPUP=1 -- '/usr/local/bin/ostt' '--paste'")
+            |arg| arg.contains("exec env OSTT_POPUP=1 '/usr/local/bin/ostt' '--paste'")
         ));
     }
 
@@ -513,7 +513,39 @@ mod tests {
             .any(|args| args == ["-e", "/bin/bash", "-c"]));
         assert!(args
             .last()
-            .is_some_and(|arg| arg.contains("exec env OSTT_POPUP=1 -- 'ostt' '-c'")));
+            .is_some_and(|arg| arg.contains("exec env OSTT_POPUP=1 'ostt' '-c'")));
+    }
+
+    /// The Ghostty wrapper must actually start ostt: checking the command's
+    /// text let `exec env NAME=VALUE -- ostt` through, which runs `--`.
+    #[cfg(unix)]
+    #[test]
+    fn ghostty_shell_wrapper_runs_ostt_with_the_popup_env() {
+        let home = tempfile::tempdir().unwrap();
+        let args = build_terminal_args_for_platform(
+            LaunchPlatform::Other,
+            TerminalEmulator::Ghostty,
+            "/usr/bin/ghostty",
+            &PopupConfig::default(),
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                "printf 'popup=%s args=%s' \"$OSTT_POPUP\" \"$0\"".to_string(),
+                "it's".to_string(),
+            ],
+        );
+
+        let output = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .env("HOME", home.path())
+            .env("TERM", "dumb")
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.ends_with("popup=1 args=it's"), "{stdout:?}");
     }
 
     #[test]
