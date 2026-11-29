@@ -14,19 +14,31 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 
 /// Builds a `reqwest::Client` with redirects disabled (so custom auth headers
 /// such as `xi-api-key` and private audio payloads are never forwarded across
-/// redirects) and explicit connect + request timeouts.
+/// redirects) and explicit connect and request timeouts; see [`client_builder`].
 pub(super) fn build_http_client(
     timeout_secs: Option<u64>,
     default_timeout_secs: u64,
 ) -> anyhow::Result<Client> {
-    Client::builder()
+    client_builder(timeout_secs, default_timeout_secs)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .timeout(Duration::from_secs(
-            timeout_secs.unwrap_or(default_timeout_secs),
-        ))
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))
+}
+
+/// A client builder with a connect timeout and a request timeout.
+///
+/// A configured `timeout_secs` limits the whole request. The provider's
+/// default only limits how long the server may stay silent, so a long upload
+/// or a long recording that is still being transferred is never cut off.
+pub(super) fn client_builder(
+    timeout_secs: Option<u64>,
+    default_timeout_secs: u64,
+) -> reqwest::ClientBuilder {
+    let builder = Client::builder().connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+    match timeout_secs {
+        Some(secs) => builder.timeout(Duration::from_secs(secs)),
+        None => builder.read_timeout(Duration::from_secs(default_timeout_secs)),
+    }
 }
 
 /// Infers a MIME type from the audio file extension instead of hardcoding `audio/mpeg`.
@@ -134,6 +146,43 @@ pub(super) async fn ensure_success(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves one response whose body arrives in pieces over `total`.
+    fn serve_slowly(total: Duration) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let pieces = 6;
+            let body = "x".repeat(pieces);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {pieces}\r\n\r\n"
+            );
+            for byte in body.bytes() {
+                std::thread::sleep(total / pieces as u32);
+                let _ = stream.write_all(&[byte]);
+            }
+        });
+        url
+    }
+
+    /// Long transfers that keep making progress must not hit the provider's
+    /// default timeout; only a configured `timeout_secs` limits the total.
+    #[tokio::test]
+    async fn default_timeout_limits_silence_not_the_whole_transfer() {
+        let url = serve_slowly(Duration::from_millis(2400));
+        let client = build_http_client(None, 1).unwrap();
+        let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "xxxxxx");
+
+        let url = serve_slowly(Duration::from_millis(2400));
+        let client = build_http_client(Some(1), 60).unwrap();
+        let result = async { client.get(&url).send().await?.text().await }.await;
+        assert!(result.unwrap_err().is_timeout());
+    }
 
     #[test]
     fn upload_mime_type_maps_common_audio_extensions() {
