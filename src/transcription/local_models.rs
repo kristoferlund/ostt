@@ -738,7 +738,11 @@ fn safe_id_from_filename(filename: &str) -> anyhow::Result<String> {
 }
 
 async fn remote_size_mb(url: &str) -> anyhow::Result<u32> {
-    let response = reqwest::Client::new().head(url).send().await?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let response = client.head(url).send().await?;
     let header_bytes = || {
         response
             .headers()

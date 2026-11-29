@@ -343,11 +343,39 @@ pub(super) fn validate_merged_options(
     Ok(())
 }
 
-/// ElevenLabs speech-to-text response structure
+/// ElevenLabs speech-to-text response structure.
+///
+/// Standard responses return `{ "text": "..." }`; multichannel requests
+/// (`use_multi_channel = true`) return `{ "transcripts": [{ "text": "..." }, ...] }`.
 #[derive(Debug, Deserialize)]
-struct ElevenLabsResponse {
-    /// The transcribed text
+#[serde(untagged)]
+enum ElevenLabsResponse {
+    Single {
+        text: String,
+    },
+    MultiChannel {
+        transcripts: Vec<ElevenLabsChannelTranscript>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ElevenLabsChannelTranscript {
+    #[serde(default)]
     text: String,
+}
+
+impl ElevenLabsResponse {
+    fn into_text(self) -> String {
+        match self {
+            Self::Single { text } => text.trim().to_string(),
+            Self::MultiChannel { transcripts } => transcripts
+                .into_iter()
+                .map(|ch| ch.text.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
 }
 
 /// Transcribes an audio file using ElevenLabs' Scribe API.
@@ -359,19 +387,7 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    let audio_data =
-        std::fs::read(audio_path).map_err(|e| anyhow::anyhow!("Failed to read audio file: {e}"))?;
-
-    let file_name = audio_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let file_part = reqwest::multipart::Part::bytes(audio_data)
-        .file_name(file_name)
-        .mime_str("audio/mpeg")
-        .map_err(|e| anyhow::anyhow!("Failed to create file part for upload: {e}"))?;
+    let file_part = super::client::read_audio_part(audio_path).await?;
 
     let mut form = reqwest::multipart::Form::new()
         .text("model_id", config.model_id.clone())
@@ -441,7 +457,10 @@ pub(super) async fn transcribe(
         }
     }
 
-    let client = reqwest::Client::new();
+    let client = super::client::build_http_client(
+        config.timeout_secs,
+        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
+    )?;
     let url = &config.endpoint;
 
     tracing::debug!(
@@ -451,54 +470,22 @@ pub(super) async fn transcribe(
         config.keywords,
     );
 
-    let response = match client
-        .post(url)
-        .header("xi-api-key", &config.api_key)
-        .multipart(form)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            let error_msg = if e.is_connect() {
-                "Failed to connect to ElevenLabs API server. Check your internet connection."
-                    .to_string()
-            } else if e.is_timeout() {
-                "Request to ElevenLabs timed out. The API server is not responding.".to_string()
-            } else if e.to_string().contains("builder") {
-                format!("Failed to build ElevenLabs API request: {e}. This may be a configuration error.")
-            } else {
-                format!("ElevenLabs network error: {e}")
-            };
-            return Err(anyhow::anyhow!(error_msg));
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let error_body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-
-        let human_readable = match status.as_u16() {
-            401 => "ElevenLabs API key is invalid or expired. Please run 'ostt auth' to update your API key.".to_string(),
-            403 => "You don't have permission to use ElevenLabs' API. Check your API key and account status.".to_string(),
-            422 => format!("ElevenLabs API validation error: {error_body}"),
-            429 => "Too many requests to ElevenLabs. You've hit the API rate limit. Please wait and try again.".to_string(),
-            500 | 502 | 503 | 504 => "ElevenLabs API server is experiencing issues. Please try again later.".to_string(),
-            _ => format!("ElevenLabs API error (status {status}): {error_body}"),
-        };
-
-        return Err(anyhow::anyhow!(human_readable));
-    }
+    let response = super::client::send_request(
+        "ElevenLabs",
+        client
+            .post(url)
+            .header("xi-api-key", &config.api_key)
+            .multipart(form),
+    )
+    .await?;
+    let response = super::client::ensure_success("ElevenLabs", response).await?;
 
     let elevenlabs_response: ElevenLabsResponse = response
         .json()
         .await
         .map_err(|e| anyhow::anyhow!("Failed to parse ElevenLabs response: {e}"))?;
 
-    Ok(elevenlabs_response.text.trim().to_string())
+    Ok(elevenlabs_response.into_text())
 }
 
 fn add_string_or_string_list_fields(
@@ -657,5 +644,18 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn parses_single_and_multichannel_responses() {
+        let single: ElevenLabsResponse =
+            serde_json::from_str(r#"{"text":" Hello world "}"#).unwrap();
+        assert_eq!(single.into_text(), "Hello world");
+
+        let multi: ElevenLabsResponse = serde_json::from_str(
+            r#"{"transcripts":[{"channel_index":0,"text":" First speaker "},{"channel_index":1,"text":"Second speaker"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(multi.into_text(), "First speaker\nSecond speaker");
     }
 }

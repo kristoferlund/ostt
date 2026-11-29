@@ -4,7 +4,6 @@
 
 use serde::Deserialize;
 use std::path::Path;
-use std::time::Duration;
 
 use super::TranscriptionConfig;
 use crate::config::ModelOptionValue;
@@ -160,24 +159,8 @@ pub(super) async fn transcribe(
     if config.model_id == "klang/pianissimo" {
         return super::berget_realtime::transcribe(config, audio_path).await;
     }
-    let audio_data =
-        std::fs::read(audio_path).map_err(|e| anyhow::anyhow!("Failed to read audio file: {e}"))?;
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(config.timeout_secs.unwrap_or(30 * 60)))
-        .build()?;
-
-    let file_name = audio_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let file_part = reqwest::multipart::Part::bytes(audio_data)
-        .file_name(file_name)
-        .mime_str(upload_mime_type(audio_path))
-        .map_err(|e| anyhow::anyhow!("Failed to create file part for upload: {e}"))?;
+    let client = super::client::build_http_client(config.timeout_secs, 30 * 60)?;
+    let file_part = super::client::read_audio_part(audio_path).await?;
 
     let mut form = reqwest::multipart::Form::new()
         .part("file", file_part)
@@ -251,48 +234,15 @@ pub(super) async fn transcribe(
         debug_params.join("\n    ")
     );
 
-    let response = match client
-        .post(endpoint)
-        .bearer_auth(&config.api_key)
-        .multipart(form)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            let error_msg = if e.is_connect() {
-                "Failed to connect to Berget API server. Check your internet connection."
-                    .to_string()
-            } else if e.is_timeout() {
-                "Request to Berget timed out. The API server is not responding.".to_string()
-            } else if e.to_string().contains("builder") {
-                format!(
-                    "Failed to build Berget API request: {e}. This may be a configuration error."
-                )
-            } else {
-                format!("Berget network error: {e}")
-            };
-            return Err(anyhow::anyhow!(error_msg));
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let error_body = response
-            .text()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to read Berget error response: {e}"))?;
-
-        let human_readable = match status.as_u16() {
-            401 => "Berget API key is invalid or expired. Please run 'ostt auth' to update your API key.".to_string(),
-            403 => "You don't have permission to use Berget's API. Check your API key and account status.".to_string(),
-            429 => "Too many requests to Berget. You've hit the API rate limit. Please wait and try again.".to_string(),
-            500 | 502 | 503 | 504 => "Berget API server is experiencing issues. Please try again later.".to_string(),
-            _ => format!("Berget API error (status {status}): {error_body}"),
-        };
-
-        return Err(anyhow::anyhow!(human_readable));
-    }
+    let response = super::client::send_request(
+        "Berget",
+        client
+            .post(endpoint)
+            .bearer_auth(&config.api_key)
+            .multipart(form),
+    )
+    .await?;
+    let response = super::client::ensure_success("Berget", response).await?;
 
     let berget_response: BergetResponse = response.json().await.map_err(|e| {
         if e.is_timeout() {
@@ -310,23 +260,6 @@ pub(super) async fn transcribe(
     );
 
     Ok(berget_response.text.trim().to_string())
-}
-
-fn upload_mime_type(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("mp3" | "mpga") => "audio/mpeg",
-        Some("mp4") => "video/mp4",
-        Some("mpeg") => "video/mpeg",
-        Some("m4a") => "audio/mp4",
-        Some("wav") => "audio/wav",
-        Some("webm") => "audio/webm",
-        _ => "application/octet-stream",
-    }
 }
 
 fn response_format(config: &TranscriptionConfig) -> Option<&str> {
@@ -349,7 +282,9 @@ fn response_format(config: &TranscriptionConfig) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcription::api::client::upload_mime_type;
     use crate::transcription::provider::TranscriptionProvider;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct MockServer {

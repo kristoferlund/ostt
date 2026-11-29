@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use std::path::Path;
-use std::time::Duration;
 
 use indexmap::IndexMap;
 
@@ -63,17 +62,7 @@ pub(super) async fn transcribe(
         )
     })?;
 
-    let audio_data = std::fs::read(audio_path)
-        .map_err(|err| anyhow::anyhow!("failed to read audio file: {err}"))?;
-    let file_name = audio_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    let file_part = reqwest::multipart::Part::bytes(audio_data)
-        .file_name(file_name)
-        .mime_str("application/octet-stream")
-        .map_err(|err| anyhow::anyhow!("failed to create file part for upload: {err}"))?;
+    let file_part = super::client::read_audio_part(audio_path).await?;
 
     let mut form = reqwest::multipart::Form::new()
         .part("file", file_part)
@@ -97,11 +86,10 @@ pub(super) async fn transcribe(
         debug_params.push(format!("response_format={response_format}"));
     }
 
-    let mut client = reqwest::Client::builder();
-    if let Some(timeout_secs) = config.timeout_secs {
-        client = client.timeout(Duration::from_secs(timeout_secs));
-    }
-    let client = client.build()?;
+    let client = super::client::build_http_client(
+        config.timeout_secs,
+        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
+    )?;
 
     tracing::debug!(
         "OpenAI-compatible HTTP transcription:\n  URL: {}\n  Body parameters: {}",
