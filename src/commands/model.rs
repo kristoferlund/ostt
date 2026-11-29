@@ -282,16 +282,17 @@ pub async fn handle_model_local_download(model_id: String) -> anyhow::Result<()>
     }
 
     eprintln!("Downloading local model: {full_model_id}");
-    local_models::download_model(
+    local_models::download_model_verified(
         &entry.url,
         &destination,
+        entry.sha256.as_deref(),
         Some(Box::new(|downloaded_bytes, total_bytes, speed_mbps| {
             print_download_progress(downloaded_bytes, total_bytes, speed_mbps);
         })),
+        None,
     )
     .await?;
     eprintln!();
-    local_models::validate_downloaded_model(&entry)?;
     local_models::mark_downloaded_registry_model(&entry)?;
     println!("Downloaded local model: {full_model_id}");
     Ok(())

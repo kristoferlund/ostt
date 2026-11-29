@@ -192,10 +192,26 @@ pub fn model_filename(id: &str, url: &str) -> String {
         .next()
         .and_then(|without_query| without_query.rsplit('/').next())
         .and_then(|segment| segment.rsplit_once('.').map(|(_, extension)| extension))
-        .filter(|extension| !extension.is_empty())
+        .filter(|extension| {
+            !extension.is_empty() && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
         .unwrap_or("bin");
 
     format!("{id}.{extension}")
+}
+
+/// Strips credentials, query parameters, and fragments from a URL before logging.
+pub(crate) fn redact_url_for_log(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
 }
 
 pub fn model_destination(entry: &RegistryEntry) -> PathBuf {
@@ -256,6 +272,7 @@ pub fn validate_downloaded_model(entry: &RegistryEntry) -> anyhow::Result<()> {
         std::io::copy(&mut fs::File::open(&path)?, &mut hasher)?;
         let actual_sha256 = format!("{:x}", hasher.finalize());
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+            let _ = fs::remove_file(&path);
             anyhow::bail!(
                 "downloaded model checksum mismatch for {}: expected {}, got {}",
                 entry.id,
@@ -270,9 +287,34 @@ pub fn validate_downloaded_model(entry: &RegistryEntry) -> anyhow::Result<()> {
 
 pub fn is_safe_model_id(id: &str) -> bool {
     !id.is_empty()
+        && !id.starts_with('.')
+        && !id.contains("..")
         && id
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+}
+
+fn is_valid_sha256(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn validate_remote_registry_entry(entry: &RegistryEntry) -> anyhow::Result<()> {
+    validate_model_provider(entry)?;
+    if !is_safe_model_id(&entry.id) {
+        anyhow::bail!("unsafe model id '{}'", entry.id);
+    }
+    let parsed_url = Url::parse(&entry.url)
+        .map_err(|error| anyhow::anyhow!("invalid URL for '{}': {error}", entry.id))?;
+    if parsed_url.scheme() != "https" {
+        anyhow::bail!("non-HTTPS model URL for '{}'", entry.id);
+    }
+    let Some(sha256) = entry.sha256.as_deref() else {
+        anyhow::bail!("missing sha256 checksum for '{}'", entry.id);
+    };
+    if !is_valid_sha256(sha256) {
+        anyhow::bail!("invalid sha256 checksum for '{}'", entry.id);
+    }
+    Ok(())
 }
 
 pub fn full_model_id(provider_id: &str, id: &str) -> String {
@@ -352,12 +394,12 @@ async fn fetch_registry_from_url(url: &str) -> anyhow::Result<Vec<RegistryEntry>
             document.version
         );
     }
-    // Skip entries for providers this version does not support, so a registry
-    // that adds a provider keeps working for older clients.
+    // Skip entries for providers this version does not support or that fail
+    // safety checks (unsafe ID, non-HTTPS URL, missing checksum).
     Ok(document
         .models
         .into_iter()
-        .filter(|entry| match validate_model_provider(entry) {
+        .filter(|entry| match validate_remote_registry_entry(entry) {
             Ok(()) => true,
             Err(error) => {
                 tracing::warn!("Skipping registry entry: {error}");
@@ -381,6 +423,16 @@ pub async fn download_model_with_handle(
     progress: Option<DownloadProgressCallback>,
     handle: Option<DownloadHandle>,
 ) -> anyhow::Result<()> {
+    download_model_verified(url, dest_path, None, progress, handle).await
+}
+
+pub async fn download_model_verified(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: Option<&str>,
+    progress: Option<DownloadProgressCallback>,
+    handle: Option<DownloadHandle>,
+) -> anyhow::Result<()> {
     let response = unless_cancelled(handle.as_ref(), reqwest::get(url))
         .await?
         .map_err(|error| anyhow::anyhow!("failed to start model download: {error}"))?;
@@ -400,12 +452,17 @@ pub async fn download_model_with_handle(
     let mut downloaded_bytes = 0_u64;
     let started_at = Instant::now();
     let mut stream = response.bytes_stream();
+    let expected_sha256 = expected_sha256.filter(|sha| !sha.is_empty());
+    let mut hasher = expected_sha256.map(|_| Sha256::new());
 
     let result = async {
         while let Some(chunk) = unless_cancelled(handle.as_ref(), stream.next()).await? {
             let chunk = chunk
                 .map_err(|error| anyhow::anyhow!("failed while downloading model: {error}"))?;
             file.write_all(&chunk)?;
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&chunk);
+            }
             downloaded_bytes += chunk.len() as u64;
 
             if let Some(callback) = progress.as_ref() {
@@ -420,6 +477,20 @@ pub async fn download_model_with_handle(
         }
 
         file.sync_all()?;
+        if let (Some(expected), Some(hasher)) = (expected_sha256, hasher) {
+            let actual = format!("{:x}", hasher.finalize());
+            if !actual.eq_ignore_ascii_case(expected) {
+                anyhow::bail!(
+                    "downloaded model checksum mismatch for {}: expected {}, got {}",
+                    dest_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("model"),
+                    expected,
+                    actual
+                );
+            }
+        }
         Ok(())
     }
     .await;
@@ -1118,9 +1189,22 @@ mod tests {
     fn safe_model_id_allows_only_portable_filename_characters() {
         assert!(is_safe_model_id("kb-whisper.large_v3"));
         assert!(!is_safe_model_id(""));
+        assert!(!is_safe_model_id("."));
+        assert!(!is_safe_model_id(".."));
+        assert!(!is_safe_model_id(".hidden"));
+        assert!(!is_safe_model_id("foo..bar"));
         assert!(!is_safe_model_id("Large"));
         assert!(!is_safe_model_id("model/name"));
         assert!(!is_safe_model_id("model name"));
+    }
+
+    #[test]
+    fn redact_url_for_log_strips_secrets_and_query_params() {
+        assert_eq!(
+            redact_url_for_log("https://user:secret@example.com/model.gguf?token=abc#frag"),
+            "https://example.com/model.gguf"
+        );
+        assert_eq!(redact_url_for_log("not a url"), "<invalid-url>");
     }
 
     #[test]
@@ -1321,11 +1405,18 @@ mod tests {
         });
     }
 
+    fn remote_registry_entry(id: &str) -> RegistryEntry {
+        RegistryEntry {
+            sha256: Some("0".repeat(64)),
+            ..registry_entry(id)
+        }
+    }
+
     #[tokio::test]
     async fn fetch_registry_from_url_parses_registry_entries() {
         let body = serde_json::to_vec(&serde_json::json!({
             "version": 1,
-            "models": [registry_entry("turbo")]
+            "models": [remote_registry_entry("turbo")]
         }))
         .expect("serialize registry");
         let url = serve_once("200 OK", "application/json", body);
@@ -1341,13 +1432,13 @@ mod tests {
     async fn fetch_registry_from_url_skips_unsupported_providers_but_keeps_the_rest() {
         // A registry that adds a provider must not hide every model from
         // clients that predate it.
-        let mut future = registry_entry("future-model");
+        let mut future = remote_registry_entry("future-model");
         future.provider_id = "not-a-provider".to_string();
-        let mut parakeet = registry_entry("parakeet-ultra");
+        let mut parakeet = remote_registry_entry("parakeet-ultra");
         parakeet.provider_id = "parakeet".to_string();
         let body = serde_json::to_vec(&serde_json::json!({
             "version": 1,
-            "models": [registry_entry("small"), future, parakeet]
+            "models": [remote_registry_entry("small"), future, parakeet]
         }))
         .expect("serialize registry");
         let url = serve_once("200 OK", "application/json", body);
@@ -1356,6 +1447,46 @@ mod tests {
 
         let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(ids, ["small", "parakeet-ultra"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_registry_from_url_skips_unsafe_ids_non_https_and_missing_sha256() {
+        let mut traversal = remote_registry_entry("..");
+        traversal.id = "../escape".to_string();
+        let mut plain_http = remote_registry_entry("http-model");
+        plain_http.url = "http://example.com/model.bin".to_string();
+        let no_sha = registry_entry("no-sha");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "models": [remote_registry_entry("small"), traversal, plain_http, no_sha]
+        }))
+        .expect("serialize registry");
+        let url = serve_once("200 OK", "application/json", body);
+
+        let entries = fetch_registry_from_url(&url).await.expect("registry");
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["small"]);
+    }
+
+    #[tokio::test]
+    async fn download_model_verified_never_installs_file_on_checksum_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("turbo.bin");
+        let url = serve_once("200 OK", "application/octet-stream", b"tampered".to_vec());
+        let wrong_sha = format!("{:x}", Sha256::digest(b"expected"));
+
+        let err = download_model_verified(&url, &dest, Some(&wrong_sha), None, None)
+            .await
+            .expect_err("mismatched checksum must fail");
+        assert!(err.to_string().contains("checksum mismatch"));
+        assert!(
+            !dest.exists(),
+            "tampered model must not be renamed into place"
+        );
+        assert!(
+            !dest.with_extension("tmp").exists(),
+            "temp file must be removed"
+        );
     }
 
     #[tokio::test]
@@ -1564,6 +1695,10 @@ mod tests {
 
             let error = validate_downloaded_model(&entry).expect_err("corrupted file");
             assert!(error.to_string().contains("checksum mismatch"));
+            assert!(
+                !model_destination(&entry).exists(),
+                "corrupted download must be removed"
+            );
         });
     }
 

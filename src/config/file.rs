@@ -669,7 +669,7 @@ impl OsttConfig {
     pub fn save(&self) -> anyhow::Result<()> {
         let config_path = get_config_path()?;
         let config_content = toml::to_string_pretty(&config_to_table(self)?)?;
-        fs::write(&config_path, config_content)?;
+        crate::app_dirs::write_private_preserving_symlink(&config_path, config_content.as_bytes())?;
         tracing::info!("Configuration saved");
         Ok(())
     }

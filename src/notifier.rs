@@ -63,7 +63,7 @@ fn try_desktop_notification(title: &str, message: &str) -> anyhow::Result<()> {
         anyhow::bail!("notify-send not found");
     }
     run_status(
-        Command::new("notify-send").args([title, message]),
+        Command::new("notify-send").args(["--", title, message]),
         "notify-send",
     )
 }

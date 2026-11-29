@@ -10,10 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{self, SelectedModel};
 use crate::transcription::local_models::{
-    delete_model, download_model_with_handle, fetch_registry, is_safe_model_id, load_state,
-    mark_downloaded_registry_model, model_destination, register_downloaded_custom_model,
-    resolve_custom_model, validate_custom_model_registration, validate_downloaded_model,
-    DownloadHandle, LocalModelState, RegistryEntry,
+    delete_model, fetch_registry, is_safe_model_id, load_state, mark_downloaded_registry_model,
+    model_destination, register_downloaded_custom_model, resolve_custom_model,
+    validate_custom_model_registration, DownloadHandle, LocalModelState, RegistryEntry,
 };
 use crate::transcription::{self, TranscriptionProvider};
 use crate::ui::session::{self, Chrome, Routed};
@@ -681,9 +680,10 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
     let task = tokio::spawn(async move {
         let destination = model_destination(&task_entry);
         // Progress is shared with the TUI loop through a small mutex-protected snapshot.
-        if let Err(error) = download_model_with_handle(
+        if let Err(error) = crate::transcription::local_models::download_model_verified(
             &task_entry.url,
             &destination,
+            task_entry.sha256.as_deref(),
             Some(Box::new(
                 move |downloaded_bytes, total_bytes, speed_mbps| {
                     if let Ok(mut state) = progress_state.lock() {
@@ -706,7 +706,7 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
             tracing::error!(
                 "Failed to download local model '{}' from '{}': {}",
                 task_entry.id,
-                task_entry.url,
+                crate::transcription::local_models::redact_url_for_log(&task_entry.url),
                 error
             );
             return Err(error);
@@ -714,9 +714,6 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
         if let Ok(mut state) = status_state.lock() {
             state.status = "Verifying".to_string();
         }
-        // Hashing and loading a model take seconds; keep them off the async workers.
-        let verify_entry = task_entry.clone();
-        tokio::task::spawn_blocking(move || validate_downloaded_model(&verify_entry)).await??;
         if is_custom {
             // Custom URLs do not say which engine family they hold.
             let path = destination.clone();

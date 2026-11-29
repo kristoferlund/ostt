@@ -81,6 +81,18 @@ pub(crate) fn write_private(path: &Path, content: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Like [`write_private`], but follows an existing symlink so dotfiles setups
+/// that symlink `ostt.toml` keep their link intact while still replacing the
+/// target atomically with a 0600 file.
+pub(crate) fn write_private_preserving_symlink(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let target = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(err) => return Err(err),
+    };
+    write_private(&target, content)
+}
+
 /// Makes everything ostt creates from here on readable only by this user,
 /// whatever the umask it was started with, and makes the data, config and log
 /// directories private before any command reads or writes them. What older

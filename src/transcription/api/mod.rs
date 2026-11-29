@@ -27,7 +27,7 @@ use indexmap::IndexMap;
 use std::ops::RangeInclusive;
 
 /// Configuration for transcription requests
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TranscriptionConfig {
     /// The provider to use
     pub provider: TranscriptionProvider,
@@ -45,6 +45,28 @@ pub struct TranscriptionConfig {
     pub keywords: Vec<String>,
     /// Validated request params for the selected model
     pub params: IndexMap<String, ModelOptionValue>,
+}
+
+impl std::fmt::Debug for TranscriptionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptionConfig")
+            .field("provider", &self.provider)
+            .field("model_id", &self.model_id)
+            .field("endpoint", &self.endpoint)
+            .field(
+                "api_key",
+                if self.api_key.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("api_key_configured", &self.api_key_configured)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("keywords", &self.keywords)
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 impl TranscriptionConfig {
@@ -353,3 +375,23 @@ pub(crate) fn all_models() -> Vec<&'static ModelSpec> {
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcription_config_debug_redacts_api_key() {
+        let cfg = TranscriptionConfig::new_cloud(
+            TranscriptionProvider::OpenAI,
+            "whisper-1".to_string(),
+            "https://api.openai.com/v1/audio/transcriptions",
+            "sk-super-secret".to_string(),
+            Vec::new(),
+            IndexMap::new(),
+        );
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("sk-super-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
+}
