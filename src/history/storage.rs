@@ -147,18 +147,7 @@ impl HistoryManager {
         })?;
         for row in rows {
             let (id, text, timestamp_str) = row?;
-            match DateTime::parse_from_rfc3339(&timestamp_str) {
-                Ok(dt) => entries.push(TranscriptionEntry {
-                    id,
-                    text,
-                    created_at: dt.with_timezone(&Local),
-                }),
-                Err(err) => {
-                    tracing::warn!(
-                        "Skipping history row {id} with invalid timestamp '{timestamp_str}': {err}"
-                    );
-                }
-            }
+            entries.extend(parse_entry(id, text, &timestamp_str));
         }
 
         Ok(entries)
@@ -177,35 +166,27 @@ impl HistoryManager {
         index: usize,
     ) -> Result<Option<TranscriptionEntry>> {
         let connection = self.get_connection()?;
+        // Counted the way `get_all_transcriptions` lists them, skipping rows
+        // with a corrupt timestamp, so entry N here is entry N there.
         let offset = index.saturating_sub(1);
-
-        let mut statement = connection.prepare(
-            "SELECT id, text, created_at FROM transcriptions ORDER BY id DESC LIMIT 1 OFFSET ?1",
-        )?;
-
-        let entry = statement
-            .query_row(params![offset], |row| {
-                let id = row.get::<_, i64>(0)?;
-                let text = row.get::<_, String>(1)?;
-                let timestamp_str = row.get::<_, String>(2)?;
-
-                let created_at = DateTime::parse_from_rfc3339(&timestamp_str)
-                    .map(|dt| dt.with_timezone(&Local))
-                    .map_err(|_| {
-                        rusqlite::Error::InvalidParameterName(
-                            "Invalid timestamp format".to_string(),
-                        )
-                    })?;
-
-                Ok(TranscriptionEntry {
-                    id,
-                    text,
-                    created_at,
-                })
-            })
-            .optional()?;
-
-        Ok(entry)
+        let mut statement = connection
+            .prepare("SELECT id, text, created_at FROM transcriptions ORDER BY id DESC")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (id, text, timestamp_str) = row?;
+            entries.extend(parse_entry(id, text, &timestamp_str));
+            if entries.len() > offset {
+                return Ok(entries.pop());
+            }
+        }
+        Ok(None)
     }
 
     /// Retrieves a single transcription by ID.
@@ -246,6 +227,21 @@ impl HistoryManager {
             .optional()?;
 
         Ok(entry)
+    }
+}
+
+/// A history entry, or `None` (logged) when its timestamp is corrupt.
+fn parse_entry(id: i64, text: String, timestamp: &str) -> Option<TranscriptionEntry> {
+    match DateTime::parse_from_rfc3339(timestamp) {
+        Ok(dt) => Some(TranscriptionEntry {
+            id,
+            text,
+            created_at: dt.with_timezone(&Local),
+        }),
+        Err(err) => {
+            tracing::warn!("Skipping history row {id} with invalid timestamp '{timestamp}': {err}");
+            None
+        }
     }
 }
 
@@ -332,5 +328,9 @@ mod tests {
 
         let latest = history.get_transcription_by_index(1).unwrap().unwrap();
         assert_eq!(latest.text, "second after dst");
+        // The corrupt row is skipped here too, so index 2 matches the list.
+        let second = history.get_transcription_by_index(2).unwrap().unwrap();
+        assert_eq!(second.text, "first before dst");
+        assert!(history.get_transcription_by_index(3).unwrap().is_none());
     }
 }

@@ -145,8 +145,9 @@ pub async fn request_transcription(
         .await
         .context("could not connect to daemon socket")
         .map_err(DaemonTranscriptionError::Unavailable)?;
+    let limit = transcription_timeout(audio_path);
     let resp = timeout(
-        Duration::from_secs(120),
+        limit,
         send(
             &mut stream,
             &Request::Transcribe {
@@ -157,7 +158,12 @@ pub async fn request_transcription(
         ),
     )
     .await
-    .map_err(|_| DaemonTranscriptionError::Failed(anyhow!("daemon transcription timed out")))?
+    .map_err(|_| {
+        DaemonTranscriptionError::Failed(anyhow!(
+            "daemon transcription timed out after {}s",
+            limit.as_secs()
+        ))
+    })?
     .ok_or_else(|| {
         DaemonTranscriptionError::Unavailable(anyhow!("daemon closed connection unexpectedly"))
     })?;
@@ -171,6 +177,20 @@ pub async fn request_transcription(
             Err(DaemonTranscriptionError::Failed(anyhow!(message)))
         }
     }
+}
+
+/// How long to wait for the daemon to transcribe `audio_path`: two minutes
+/// plus ten times the audio's length, since a large model on a CPU can run
+/// slower than real time. A daemon that dies closes the connection sooner.
+fn transcription_timeout(audio_path: &Path) -> Duration {
+    const BASE: Duration = Duration::from_secs(120);
+    let audio = hound::WavReader::open(audio_path)
+        .map(|reader| {
+            let rate = reader.spec().sample_rate.max(1);
+            Duration::from_secs_f64(f64::from(reader.duration()) / f64::from(rate))
+        })
+        .unwrap_or_default();
+    BASE + audio * 10
 }
 
 /// Ask the daemon to shut down gracefully and wait for its process to exit.
@@ -276,4 +296,34 @@ async fn send<'a>(stream: &mut UnixStream, req: &Request<'a>) -> Option<Response
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).await.ok()?;
     serde_json::from_slice(&buf).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long recording must not time out while the daemon is still busy
+    /// transcribing it: a timeout fails instead of falling back in-process.
+    #[test]
+    fn transcription_timeout_grows_with_the_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for _ in 0..16_000 * 30 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        assert_eq!(transcription_timeout(&path), Duration::from_secs(420));
+        assert_eq!(
+            transcription_timeout(&dir.path().join("missing.wav")),
+            Duration::from_secs(120)
+        );
+    }
 }
