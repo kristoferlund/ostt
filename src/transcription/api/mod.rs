@@ -1,12 +1,12 @@
 //! Transcription API client with provider-specific implementations.
 //!
-//! This module provides a trait-based system for handling multiple transcription providers
-//! (OpenAI, Deepgram, etc.) with their respective APIs. Each provider implements the
-//! `TranscriptionProvider` trait to handle authentication and API communication.
+//! Each provider module exposes its model catalog, option schema, validation,
+//! and `transcribe` function; this module dispatches by [`TranscriptionProvider`].
 
 mod assemblyai;
 mod berget;
 mod berget_realtime;
+mod client;
 mod command;
 mod deepgram;
 mod deepinfra;
@@ -217,19 +217,19 @@ pub(crate) fn is_retired_param(provider_id: &str, option_name: &str) -> bool {
 }
 
 pub(crate) fn option_schema(provider_id: &str, model_id: &str) -> Option<ModelOptionSchema> {
-    match provider_id {
-        "openai" => openai::option_schema(model_id),
-        "deepgram" => deepgram::option_schema(model_id),
-        "deepinfra" => deepinfra::option_schema(model_id),
-        "groq" => groq::option_schema(model_id),
-        "assemblyai" => assemblyai::option_schema(model_id),
-        "berget" => berget::option_schema(model_id),
-        "elevenlabs" => elevenlabs::option_schema(model_id),
-        "mistral" => mistral::option_schema(model_id),
-        "whisper" => local::option_schema(model_id),
-        "parakeet" => local::parakeet_option_schema(model_id),
-        "http" => http::option_schema(model_id),
-        _ => None,
+    match TranscriptionProvider::from_id(provider_id)? {
+        TranscriptionProvider::OpenAI => openai::option_schema(model_id),
+        TranscriptionProvider::Deepgram => deepgram::option_schema(model_id),
+        TranscriptionProvider::DeepInfra => deepinfra::option_schema(model_id),
+        TranscriptionProvider::Groq => groq::option_schema(model_id),
+        TranscriptionProvider::AssemblyAI => assemblyai::option_schema(model_id),
+        TranscriptionProvider::Berget => berget::option_schema(model_id),
+        TranscriptionProvider::ElevenLabs => elevenlabs::option_schema(model_id),
+        TranscriptionProvider::Mistral => mistral::option_schema(model_id),
+        TranscriptionProvider::Whisper => local::option_schema(model_id),
+        TranscriptionProvider::Parakeet => local::parakeet_option_schema(model_id),
+        TranscriptionProvider::Http => http::option_schema(model_id),
+        TranscriptionProvider::Command => None,
     }
 }
 
@@ -238,17 +238,22 @@ pub(crate) fn validate_params(
     full_model_id: &str,
     options: &IndexMap<String, ModelOptionValue>,
 ) -> anyhow::Result<()> {
-    match provider_id {
-        "openai" => openai::validate_options(full_model_id, options),
-        "groq" => groq::validate_options(full_model_id, options),
-        "deepinfra" => deepinfra::validate_options(full_model_id, options),
-        "assemblyai" => assemblyai::validate_options(full_model_id, options),
-        "berget" => berget::validate_options(full_model_id, options),
-        "elevenlabs" => elevenlabs::validate_options(full_model_id, options),
-        "mistral" => mistral::validate_options(full_model_id, options),
-        "whisper" => local::validate_options(full_model_id, options),
-        "http" => http::validate_options(full_model_id, options),
-        _ => Ok(()),
+    let Some(provider) = TranscriptionProvider::from_id(provider_id) else {
+        return Ok(());
+    };
+    match provider {
+        TranscriptionProvider::OpenAI => openai::validate_options(full_model_id, options),
+        TranscriptionProvider::Groq => groq::validate_options(full_model_id, options),
+        TranscriptionProvider::DeepInfra => deepinfra::validate_options(full_model_id, options),
+        TranscriptionProvider::AssemblyAI => assemblyai::validate_options(full_model_id, options),
+        TranscriptionProvider::Berget => berget::validate_options(full_model_id, options),
+        TranscriptionProvider::ElevenLabs => elevenlabs::validate_options(full_model_id, options),
+        TranscriptionProvider::Mistral => mistral::validate_options(full_model_id, options),
+        TranscriptionProvider::Whisper => local::validate_options(full_model_id, options),
+        TranscriptionProvider::Http => http::validate_options(full_model_id, options),
+        TranscriptionProvider::Deepgram
+        | TranscriptionProvider::Parakeet
+        | TranscriptionProvider::Command => Ok(()),
     }
 }
 

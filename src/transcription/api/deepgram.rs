@@ -209,10 +209,11 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    let audio_data =
-        std::fs::read(audio_path).map_err(|e| anyhow::anyhow!("Failed to read audio file: {e}"))?;
-
-    let client = reqwest::Client::new();
+    let audio_data = super::client::read_audio_bytes(audio_path).await?;
+    let client = super::client::build_http_client(
+        config.timeout_secs,
+        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
+    )?;
 
     // Build the API URL with query parameters
     let mut url = format!("{}?model={}", config.endpoint, config.model_id);
@@ -284,49 +285,16 @@ pub(super) async fn transcribe(
         }
     }
 
-    let response = match client
-        .post(&url)
-        .header("Authorization", format!("Token {}", config.api_key))
-        .header("Content-Type", "audio/mpeg")
-        .body(audio_data)
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(e) => {
-            let error_msg = if e.is_connect() {
-                "Failed to connect to Deepgram API server. Check your internet connection."
-                    .to_string()
-            } else if e.is_timeout() {
-                "Request to Deepgram timed out. The API server is not responding.".to_string()
-            } else if e.to_string().contains("builder") {
-                format!(
-                    "Failed to build Deepgram API request: {e}. This may be a configuration error."
-                )
-            } else {
-                format!("Deepgram network error: {e}")
-            };
-            return Err(anyhow::anyhow!(error_msg));
-        }
-    };
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let error_body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-
-        let human_readable = match status.as_u16() {
-            401 => "Deepgram API key is invalid or expired. Please run 'ostt auth' to update your API key.".to_string(),
-            403 => "You don't have permission to use Deepgram's API. Check your API key and account status.".to_string(),
-            429 => "Too many requests to Deepgram. You've hit the API rate limit. Please wait and try again.".to_string(),
-            500 | 502 | 503 | 504 => "Deepgram API server is experiencing issues. Please try again later.".to_string(),
-            _ => format!("Deepgram API error (status {status}): {error_body}"),
-        };
-
-        return Err(anyhow::anyhow!(human_readable));
-    }
+    let response = super::client::send_request(
+        "Deepgram",
+        client
+            .post(&url)
+            .header("Authorization", format!("Token {}", config.api_key))
+            .header("Content-Type", super::client::upload_mime_type(audio_path))
+            .body(audio_data),
+    )
+    .await?;
+    let response = super::client::ensure_success("Deepgram", response).await?;
 
     let deepgram_response: DeepgramResponse = response
         .json()

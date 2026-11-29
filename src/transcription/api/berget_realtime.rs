@@ -28,14 +28,22 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    let output = tokio::process::Command::new(crate::recording::find_ffmpeg()?)
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(audio_path)
-        .args(["-vn", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("Failed to decode audio for Berget realtime")?;
+    let total_timeout = Duration::from_secs(config.timeout_secs.unwrap_or(120));
+    let deadline = tokio::time::Instant::now() + total_timeout;
+
+    let output = tokio::time::timeout_at(
+        deadline,
+        tokio::process::Command::new(crate::recording::find_ffmpeg()?)
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(audio_path)
+            .args(["-vn", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("Timed out decoding audio for Berget realtime")?
+    .context("Failed to decode audio for Berget realtime")?;
     if !output.status.success() {
         bail!(
             "Failed to decode audio for Berget realtime: {}",
@@ -46,18 +54,19 @@ pub(super) async fn transcribe(
         bail!("Audio file contains no samples");
     }
 
-    let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(120));
     let mut request = config.endpoint.as_str().into_client_request()?;
     let mut authorization = format!("Bearer {}", config.api_key)
         .parse::<tokio_tungstenite::tungstenite::http::HeaderValue>()?;
     authorization.set_sensitive(true);
     request.headers_mut().insert("Authorization", authorization);
-    let (mut socket, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(request))
-        .await
-        .context("Berget realtime connection timed out")?
-        .context("Failed to connect to Berget realtime API")?;
-    socket
-        .send(Message::Text(
+    let (mut socket, _) =
+        tokio::time::timeout_at(deadline, tokio_tungstenite::connect_async(request))
+            .await
+            .context("Berget realtime connection timed out")?
+            .context("Failed to connect to Berget realtime API")?;
+    tokio::time::timeout_at(
+        deadline,
+        socket.send(Message::Text(
             json!({
                 "type": "session.update",
                 "session": { "type": "transcription", "audio": { "input": {
@@ -72,19 +81,26 @@ pub(super) async fn transcribe(
             })
             .to_string()
             .into(),
-        ))
-        .await?;
+        )),
+    )
+    .await
+    .context("Berget realtime session setup timed out")??;
     loop {
-        let event = next_event(&mut socket, timeout).await?;
+        let event = next_event_until(&mut socket, deadline, None).await?;
         if event["type"] == "session.updated" {
             break;
         }
     }
 
     let (mut sender, mut receiver) = socket.split();
+    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let upload = async {
-        // 200 ms of PCM16 per message. Read responses concurrently to avoid backpressure.
+        // 200 ms of PCM16 per message. Read responses concurrently to avoid backpressure,
+        // and flush any server Ping frames as Pongs while waiting for the final transcript.
         for chunk in output.stdout.chunks(9600) {
+            while let Ok(payload) = pong_rx.try_recv() {
+                sender.send(Message::Pong(payload.into())).await?;
+            }
             sender
                 .send(Message::Text(
                     json!({
@@ -102,25 +118,40 @@ pub(super) async fn transcribe(
                     .into(),
             ))
             .await?;
+        // Keep flushing server Pongs until the receiver finishes and drops pong_tx.
+        while let Some(payload) = pong_rx.recv().await {
+            sender.send(Message::Pong(payload.into())).await?;
+        }
         Ok::<_, anyhow::Error>(())
     };
-    let (_, transcript) = tokio::try_join!(
+
+    let receive = async {
+        let result = final_transcript_until(&mut receiver, deadline, Some(&pong_tx)).await;
+        drop(pong_tx);
+        result
+    };
+
+    let (upload_res, recv_res) = tokio::join!(
         async {
-            tokio::time::timeout(timeout, upload)
+            tokio::time::timeout_at(deadline, upload)
                 .await
                 .context("Berget realtime upload timed out")?
         },
-        final_transcript(&mut receiver, timeout)
-    )?;
-    let _ = tokio::time::timeout(timeout, sender.close()).await;
+        receive
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), sender.close()).await;
+    // Prefer the server's descriptive error event over a write-side broken pipe.
+    let transcript = recv_res?;
+    upload_res?;
     Ok(transcript)
 }
 
-async fn next_event(
+async fn next_event_until(
     stream: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
-    timeout: Duration,
+    deadline: tokio::time::Instant,
+    pong_tx: Option<&tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 ) -> anyhow::Result<Value> {
-    tokio::time::timeout(timeout, async {
+    tokio::time::timeout_at(deadline, async {
         while let Some(message) = stream.next().await {
             match message? {
                 Message::Text(text) => {
@@ -133,6 +164,11 @@ async fn next_event(
                     }
                     return Ok(event);
                 }
+                Message::Ping(payload) => {
+                    if let Some(tx) = pong_tx {
+                        let _ = tx.send(payload.to_vec());
+                    }
+                }
                 Message::Close(_) => break,
                 _ => {}
             }
@@ -143,12 +179,13 @@ async fn next_event(
     .context("Berget realtime response timed out")?
 }
 
-async fn final_transcript(
+async fn final_transcript_until(
     stream: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
-    timeout: Duration,
+    deadline: tokio::time::Instant,
+    pong_tx: Option<&tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
 ) -> anyhow::Result<String> {
     loop {
-        let event = next_event(stream, timeout).await?;
+        let event = next_event_until(stream, deadline, pong_tx).await?;
         if event["type"] == "conversation.item.input_audio_transcription.completed" {
             return Ok(event["transcript"]
                 .as_str()
@@ -157,6 +194,14 @@ async fn final_transcript(
                 .to_string());
         }
     }
+}
+
+#[cfg(test)]
+async fn final_transcript(
+    stream: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    final_transcript_until(stream, tokio::time::Instant::now() + timeout, None).await
 }
 
 #[cfg(test)]

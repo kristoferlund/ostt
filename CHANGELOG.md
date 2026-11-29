@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Merge top-level flags before `ostt record` (e.g. `ostt -c record`) instead of dropping them, and update `replay`/`daemon` CLI help text.
 - Harden the local model daemon: acquire an exclusive `flock` lock before loading models, handle `SIGTERM`/`SIGINT` cleanly, verify PID ownership before unlinking socket/PID on exit, handle connections concurrently with frame size/timeout caps while serializing inference, verify `expected_model_id` on transcription requests, wait for the old daemon to exit on reload, escape executable paths in systemd/launchd service files, and avoid in-process GPU double-loads on daemon inference errors.
 - Enable SQLite WAL mode with a 5-second `busy_timeout`, order history by monotonic `id DESC` (fixing DST fall-back ordering), and skip individual rows with invalid timestamps instead of failing the entire history view.
+- Centralize cloud transcription HTTP clients with `redirect::Policy::none()` (preventing custom headers such as ElevenLabs' `xi-api-key` from leaking across redirects), explicit connect/request timeouts honoring `timeout_secs` at both provider and model levels, async file reads, and inferred audio MIME types across all providers.
+- Parse ElevenLabs multichannel responses (`{ "transcripts": [...] }`) alongside single-channel responses (#103), enforce a single deadline with WebSocket Pong flushing in Berget realtime, and stop retrying non-retryable 4xx AssemblyAI upload errors.
 
 ## 0.0.35 - 2026-11-08
 

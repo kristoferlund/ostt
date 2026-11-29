@@ -43,6 +43,8 @@ pub fn config_for_selected_model(
         ));
     }
 
+    let resolved_timeout = resolved_timeout_secs(ostt_config, selected_model);
+
     if provider == TranscriptionProvider::Command {
         let profile = external_profile_config(ostt_config, selected_model)?;
         return Ok(TranscriptionConfig::new_external(
@@ -50,7 +52,7 @@ pub fn config_for_selected_model(
             selected_model.model_id.clone(),
             profile.settings.command.clone().unwrap_or_default(),
             None,
-            profile.settings.timeout_secs,
+            resolved_timeout,
             keywords,
             params,
         ));
@@ -63,7 +65,7 @@ pub fn config_for_selected_model(
             selected_model.model_id.clone(),
             profile.settings.endpoint.clone().unwrap_or_default(),
             profile.settings.api_key.clone(),
-            profile.settings.timeout_secs,
+            resolved_timeout,
             keywords,
             params,
         ));
@@ -80,14 +82,32 @@ pub fn config_for_selected_model(
     let api_key = crate::config::get_api_key(&selected_model.provider_id)?
         .ok_or_else(|| anyhow::anyhow!(missing_api_key_guidance(provider.name())))?;
 
-    Ok(TranscriptionConfig::new_cloud(
+    let mut config = TranscriptionConfig::new_cloud(
         provider,
         selected_model.model_id.clone(),
         model.endpoint,
         api_key,
         keywords,
         params,
-    ))
+    );
+    config.timeout_secs = resolved_timeout;
+    Ok(config)
+}
+
+/// Resolves `timeout_secs` hierarchically: model-specific override first, then
+/// provider-level default.
+fn resolved_timeout_secs(
+    ostt_config: &crate::config::OsttConfig,
+    selected_model: &crate::config::SelectedModel,
+) -> Option<u64> {
+    let provider_config = ostt_config
+        .provider_configs
+        .get(&selected_model.provider_id)?;
+    provider_config
+        .models
+        .get(&selected_model.model_id)
+        .and_then(|model| model.settings.timeout_secs)
+        .or(provider_config.settings.timeout_secs)
 }
 
 fn external_profile_config<'a>(
@@ -116,6 +136,33 @@ fn missing_api_key_guidance(provider_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_timeout_secs_prefers_model_over_provider_setting() {
+        let config: crate::config::OsttConfig = toml::from_str(
+            r#"
+            [audio]
+            device = "default"
+
+            [openai]
+            timeout_secs = 90
+
+            [openai."gpt-4o-transcribe"]
+            timeout_secs = 45
+            "#,
+        )
+        .unwrap();
+        let model_override = crate::config::SelectedModel {
+            provider_id: "openai".to_string(),
+            model_id: "gpt-4o-transcribe".to_string(),
+        };
+        let provider_fallback = crate::config::SelectedModel {
+            provider_id: "openai".to_string(),
+            model_id: "whisper-1".to_string(),
+        };
+        assert_eq!(resolved_timeout_secs(&config, &model_override), Some(45));
+        assert_eq!(resolved_timeout_secs(&config, &provider_fallback), Some(90));
+    }
 
     #[test]
     fn missing_api_key_guidance_mentions_auth_and_model_steps() {

@@ -207,15 +207,10 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    let audio_data =
-        std::fs::read(audio_path).map_err(|e| anyhow::anyhow!("Failed to read audio file: {e}"))?;
+    let audio_data = super::client::read_audio_bytes(audio_path).await?;
 
-    // Configure client with timeouts
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
+    // Configure client with timeouts and no redirects
+    let client = super::client::build_http_client(config.timeout_secs, 60)?;
 
     let base_url = &config.endpoint;
 
@@ -408,7 +403,8 @@ async fn upload_with_retry(
 
         match try_upload(client, base_url, api_key, &audio_data).await {
             Ok(upload_url) => return Ok(upload_url),
-            Err(e) => {
+            Err(UploadAttemptError::NonRetryable(err)) => return Err(err),
+            Err(UploadAttemptError::Retryable(e)) => {
                 retries += 1;
                 if retries > MAX_UPLOAD_RETRIES {
                     return Err(anyhow::anyhow!(
@@ -431,13 +427,18 @@ async fn upload_with_retry(
     }
 }
 
+enum UploadAttemptError {
+    Retryable(anyhow::Error),
+    NonRetryable(anyhow::Error),
+}
+
 /// Attempts a single upload request to AssemblyAI.
 async fn try_upload(
     client: &reqwest::Client,
     base_url: &str,
     api_key: &str,
     audio_data: &[u8],
-) -> anyhow::Result<String> {
+) -> Result<String, UploadAttemptError> {
     let upload_response = client
         .post(format!("{base_url}/upload"))
         .header("Authorization", api_key)
@@ -446,7 +447,7 @@ async fn try_upload(
         .send()
         .await
         .map_err(|e| {
-            if e.is_connect() {
+            let err = if e.is_connect() {
                 anyhow::anyhow!(
                     "Failed to connect to AssemblyAI API server. Check your internet connection."
                 )
@@ -456,7 +457,8 @@ async fn try_upload(
                 )
             } else {
                 anyhow::anyhow!("AssemblyAI network error: {e}")
-            }
+            };
+            UploadAttemptError::Retryable(err)
         })?;
 
     if !upload_response.status().is_success() {
@@ -465,13 +467,19 @@ async fn try_upload(
             .text()
             .await
             .unwrap_or_else(|_| "Unknown error".to_string());
-        return Err(anyhow::anyhow!(format_error(status.as_u16(), &error_body)));
+        let err = anyhow::anyhow!(format_error(status.as_u16(), &error_body));
+        let code = status.as_u16();
+        if code == 429 || code >= 500 {
+            return Err(UploadAttemptError::Retryable(err));
+        }
+        return Err(UploadAttemptError::NonRetryable(err));
     }
 
-    let upload: UploadResponse = upload_response
-        .json()
-        .await
-        .map_err(|e| anyhow::anyhow!("Failed to parse AssemblyAI upload response: {e}"))?;
+    let upload: UploadResponse = upload_response.json().await.map_err(|e| {
+        UploadAttemptError::NonRetryable(anyhow::anyhow!(
+            "Failed to parse AssemblyAI upload response: {e}"
+        ))
+    })?;
 
     tracing::debug!("Audio uploaded successfully");
     Ok(upload.upload_url)
