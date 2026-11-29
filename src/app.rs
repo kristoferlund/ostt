@@ -676,23 +676,10 @@ pub async fn run() -> Result<(), anyhow::Error> {
 
     let cli = Cli::parse();
     check_top_level_attach(&cli)?;
-    crate::app_dirs::make_private()?;
 
-    // Handle commands that don't need logging or config setup
-    // The `daemon run` subcommand is the long-running daemon process itself.
-    // It must use daemon-specific logging and skip the normal setup flow.
-    if let Some(Commands::Daemon {
-        command:
-            DaemonCommand::Run {
-                ref model_id,
-                idle_timeout_secs,
-            },
-    }) = cli.command
-    {
-        logging::init_logging()?;
-        return commands::daemon::handle_daemon_run(model_id.clone(), idle_timeout_secs).await;
-    }
-
+    // Generate or install shell completions before setting umask(0o077):
+    // system completion files (e.g. via `sudo ostt completions install`) must
+    // keep the caller's normal permissions so all users can read them.
     match &cli.command {
         Some(Commands::Completions {
             command: Some(CompletionsCommand::Install { shell }),
@@ -728,6 +715,27 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 "Use 'ostt completions <SHELL>' or 'ostt completions install <SHELL>'."
             ));
         }
+        _ => {}
+    }
+
+    crate::app_dirs::make_private()?;
+
+    // Handle commands that don't need logging or config setup
+    // The `daemon run` subcommand is the long-running daemon process itself.
+    // It must use daemon-specific logging and skip the normal setup flow.
+    if let Some(Commands::Daemon {
+        command:
+            DaemonCommand::Run {
+                ref model_id,
+                idle_timeout_secs,
+            },
+    }) = cli.command
+    {
+        logging::init_logging()?;
+        return commands::daemon::handle_daemon_run(model_id.clone(), idle_timeout_secs).await;
+    }
+
+    match &cli.command {
         Some(Commands::Logs { command: None }) => {
             return match commands::handle_logs() {
                 Ok(()) => Ok(()),

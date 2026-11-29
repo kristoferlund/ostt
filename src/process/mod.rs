@@ -1,6 +1,7 @@
 pub mod ai;
 pub mod bash;
 pub mod execute;
+pub(crate) mod group;
 pub mod input;
 pub mod process_view;
 

@@ -22,6 +22,7 @@ pub async fn execute_bash_action(
     input: &str,
     attachment: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
+    use crate::process::group::{end_by, ChildGroup, EndSignals};
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
@@ -31,9 +32,15 @@ pub async fn execute_bash_action(
 
     tracing::debug!("Executing bash command: {}", command);
 
-    // Spawn `sh -c <command>` with stdin piped and stdout/stderr captured
+    // Spawn `sh -c <command>` with stdin piped and stdout/stderr captured.
+    // Put the shell in its own process group so timeouts, cancellations and
+    // signals that end ostt kill both the shell and anything it started.
+    let ending = EndSignals::register()?;
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
+    cmd.arg("-c")
+        .arg(command)
+        .kill_on_drop(true)
+        .process_group(0);
     if let Some(path) = attachment {
         cmd.env("OSTT_ATTACHMENT", path);
     }
@@ -46,20 +53,33 @@ pub async fn execute_bash_action(
             tracing::error!("Bash command failed to start: {e}");
             anyhow::anyhow!("Command failed to start: {e}. Make sure the command is installed.")
         })?;
+    let mut group = ChildGroup::of(&child);
 
-    // Write input to stdin, then close it to signal EOF
-    let mut stdin = child.stdin.take().expect("stdin was piped");
-    stdin.write_all(input.as_bytes()).await?;
-    drop(stdin);
-
-    // Wait for the child to complete with timeout
-    let output = timeout(COMMAND_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
+    // Write stdin concurrently with reading stdout/stderr under the timeout so
+    // inputs larger than the OS pipe buffer (~64 KiB) cannot deadlock.
+    let stdin = child.stdin.take().expect("stdin was piped");
+    let input_bytes = input.as_bytes();
+    let write = async move {
+        let mut stdin = stdin;
+        match stdin.write_all(input_bytes).await {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+            _ => Ok(()),
+        }
+        // Dropping stdin closes it and signals EOF.
+    };
+    let run = async {
+        let (written, output) = tokio::join!(write, child.wait_with_output());
+        written.map_err(|e| anyhow::anyhow!("Failed to write stdin to command: {e}"))?;
+        output.map_err(|e| anyhow::anyhow!("Failed to wait for command: {e}"))
+    };
+    let output = tokio::select! {
+        output = timeout(COMMAND_TIMEOUT, run) => output.map_err(|_| {
             tracing::error!("Bash command timed out after 30 seconds: {}", command);
             anyhow::anyhow!("Command timed out after 30 seconds")
-        })?
-        .map_err(|e| anyhow::anyhow!("Failed to wait for command: {e}"))?;
+        })??,
+        signal = ending.recv() => end_by(signal, &mut group, || {}),
+    };
+    group.exited();
 
     // Check exit status
     if !output.status.success() {
@@ -139,5 +159,23 @@ mod tests {
         let path = std::path::Path::new("/tmp/context.png");
         let result = execute_bash_action("echo \"$OSTT_ATTACHMENT\"", "", Some(path)).await;
         assert_eq!(result.unwrap(), "/tmp/context.png");
+    }
+
+    /// Inputs larger than the OS pipe buffer (~64 KiB) must not deadlock when
+    /// the command echoes stdout while reading stdin.
+    #[tokio::test]
+    async fn large_input_does_not_deadlock() {
+        let large = "a".repeat(256 * 1024);
+        let result = execute_bash_action("cat", &large, None).await.unwrap();
+        assert_eq!(result.len(), large.len());
+    }
+
+    /// A command that exits without reading all of stdin must not fail with a
+    /// broken pipe error.
+    #[tokio::test]
+    async fn early_exit_ignores_broken_pipe() {
+        let large = "b".repeat(256 * 1024);
+        let result = execute_bash_action("echo ok", &large, None).await.unwrap();
+        assert_eq!(result, "ok");
     }
 }

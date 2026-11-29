@@ -3,9 +3,16 @@
 //! This module handles secure storage of API credentials with restricted file permissions.
 //! Credentials are stored in the user's local data directory (~/.local/share/ostt).
 
+use anyhow::Context;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn load_credentials(credentials_file: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let content = fs::read_to_string(credentials_file)?;
+    toml::from_str(&content)
+        .with_context(|| format!("Failed to parse {}", credentials_file.display()))
+}
 
 /// Returns the path to the secrets directory (~/.local/share/ostt).
 ///
@@ -31,8 +38,7 @@ pub fn save_api_key(provider_id: &str, api_key: &str) -> anyhow::Result<()> {
     let credentials_file = secrets_dir.join("credentials");
 
     let mut credentials: HashMap<String, String> = if credentials_file.exists() {
-        let content = fs::read_to_string(&credentials_file)?;
-        toml::from_str(&content).unwrap_or_default()
+        load_credentials(&credentials_file)?
     } else {
         HashMap::new()
     };
@@ -60,8 +66,7 @@ pub fn get_api_key(provider_id: &str) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
 
-    let content = fs::read_to_string(&credentials_file)?;
-    let credentials: HashMap<String, String> = toml::from_str(&content).unwrap_or_default();
+    let credentials = load_credentials(&credentials_file)?;
 
     Ok(credentials.get(provider_id).cloned())
 }
@@ -80,8 +85,7 @@ pub fn get_authorized_providers() -> anyhow::Result<Vec<String>> {
         return Ok(Vec::new());
     }
 
-    let content = fs::read_to_string(&credentials_file)?;
-    let credentials: HashMap<String, String> = toml::from_str(&content).unwrap_or_default();
+    let credentials = load_credentials(&credentials_file)?;
 
     Ok(credentials.keys().cloned().collect())
 }
@@ -100,8 +104,7 @@ pub fn clear_api_key(provider_id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let content = fs::read_to_string(&credentials_file)?;
-    let mut credentials: HashMap<String, String> = toml::from_str(&content).unwrap_or_default();
+    let mut credentials = load_credentials(&credentials_file)?;
 
     if credentials.remove(provider_id).is_some() {
         let content = toml::to_string(&credentials)?;
@@ -163,5 +166,16 @@ mod tests {
         opened.read_to_string(&mut seen).unwrap();
         assert_eq!(seen, "openai = \"sk-1\"\n");
         assert_eq!(fs::read_to_string(&path).unwrap(), "openai = \"sk-2\"\n");
+    }
+
+    /// A syntax error in the credentials file must fail loudly instead of
+    /// silently wiping every other saved API key.
+    #[test]
+    fn malformed_credentials_file_returns_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials");
+        fs::write(&path, "openai = \"sk-1\"\nnot valid toml = [\n").unwrap();
+        let err = load_credentials(&path).expect_err("malformed TOML must fail");
+        assert!(err.to_string().contains("Failed to parse"));
     }
 }

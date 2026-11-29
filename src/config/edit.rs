@@ -31,7 +31,7 @@ pub(crate) fn edit_config_file_at(
         .parse()
         .with_context(|| format!("{} is not valid TOML", path.display()))?;
     edit(&mut doc)?;
-    fs::write(path, doc.to_string())?;
+    crate::app_dirs::write_private_preserving_symlink(path, doc.to_string().as_bytes())?;
     Ok(())
 }
 
