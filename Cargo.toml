@@ -2,6 +2,7 @@
 name = "ostt"
 version = "0.0.35"
 edition = "2021"
+rust-version = "1.88"
 description = "Open Speech-to-Text recording tool with real-time volume metering and transcription"
 authors = ["Kristofer Lund <kristoferlund@users.noreply.github.com>"]
 license = "MIT"

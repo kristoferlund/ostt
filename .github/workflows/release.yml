@@ -276,9 +276,9 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libssl-dev
       - name: Install cargo-deb
-        run: cargo install cargo-deb
+        run: cargo install --locked cargo-deb --version 3.8.0
       - name: Install cargo-generate-rpm
-        run: cargo install cargo-generate-rpm
+        run: cargo install --locked cargo-generate-rpm --version 0.21.1
       - name: Build release binary
         run: cargo build --profile dist --locked
       - name: Generate shell completions
@@ -401,7 +401,9 @@ jobs:
           echo "CUDA_HOME=$CUDA_HOME" >> $GITHUB_ENV
           echo "$CUDA_HOME/bin" >> $GITHUB_PATH
       - name: Install cargo-deb and cargo-generate-rpm
-        run: cargo install cargo-deb cargo-generate-rpm
+        run: |
+          cargo install --locked cargo-deb --version 3.8.0
+          cargo install --locked cargo-generate-rpm --version 0.21.1
       - name: Build CUDA release binary
         run: cargo build --profile dist --locked --features cuda
       - name: Generate shell completions
@@ -604,7 +606,9 @@ jobs:
         run: |
           sudo apt-get install -y libvulkan-dev glslang-tools glslc spirv-headers
       - name: Install cargo-deb and cargo-generate-rpm
-        run: cargo install cargo-deb cargo-generate-rpm
+        run: |
+          cargo install --locked cargo-deb --version 3.8.0
+          cargo install --locked cargo-generate-rpm --version 0.21.1
       - name: Build Vulkan release binary
         run: cargo build --profile dist --locked --features vulkan
       - name: Generate shell completions

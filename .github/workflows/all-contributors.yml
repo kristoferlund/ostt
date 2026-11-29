@@ -1,9 +1,8 @@
 name: All Contributors
 
+# Run manually until GitHub Actions PR creation permissions are enabled on the repo.
 on:
-  push:
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: write

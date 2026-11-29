@@ -284,21 +284,6 @@ For `../aur-ostt-bin`:
 
 For `../aur-ostt-cuda-bin`:
 
-**One-time migration, required the first release after CUDA 13 support lands.**
-This package currently downloads the CUDA 12 archive and declares
-`depends=(... 'cuda' ...)`. Arch's `extra/cuda` is 13.x, so the binary it ships
-today cannot start on an up-to-date Arch system. Make these three edits once,
-then treat it as a normal per-release update:
-
-- Change the `source=()` entry from
-  `ostt-${pkgver}-cuda.tar.gz::${url}/releases/download/v${pkgver}/ostt-${pkgver}-x86_64-unknown-linux-gnu-cuda.tar.gz`
-  to
-  `ostt-${pkgver}-cuda13.tar.gz::${url}/releases/download/v${pkgver}/ostt-${pkgver}-x86_64-unknown-linux-gnu-cuda13.tar.gz`
-- Change `'cuda'` in `depends` to `'cuda>=13'`
-- Bump `pkgrel` if `pkgver` is unchanged
-
-Then, every release:
-
 - Set `pkgver=<VERSION>` in `PKGBUILD`
 - Set the first `sha256sums` entry to the **cuda13** archive checksum
 
