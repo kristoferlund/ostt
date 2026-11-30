@@ -10,30 +10,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Cloud model: ElevenLabs `scribe_v3`, the successor to Scribe v2. It takes every Scribe v2 param, plus `numbers_format` (`digits` or `words`) and `secondary_language_codes` for audio with more than one language, which needs `language_code` set. Scribe v2 stays available, now labelled as the previous generation, and no default changes.
-- `ostt paste` subcommand: reads text from stdin and pastes into the focused app using `[output.paste]` (for integrations such as `ostt-omarchy` that verify window focus before pasting).
-- `ostt model current --format json` outputs `{ model, provider, model_id, local }`, and `ostt model current` now exits non-zero when no model is selected.
+- `ostt paste` reads text from stdin and pastes it into the focused app using `[output.paste]`. Integrations such as the Omarchy dictation plugin use it to paste only after checking which window has focus.
+- `ostt model current --format json` prints `model`, `provider`, `model_id` and `local`. `ostt model current` exits non-zero when no model is selected.
 
 ### Changed
 
-- Updated built-in AI processing agent configurations for current CLIs: GitHub Copilot now reads prompts from stdin with `-s` (eliminating `/proc` prompt exposure and enabling Copilot in integrations like `ostt-omarchy`) and adds `--disallow-temp-dir`, `--disable-client-telemetry`, and `--sync-session=off`; Claude Code adds `--safe-mode` and `--no-chrome` (skipping hooks, plugins, skills, and `CLAUDE.md` while preserving OAuth); Codex disables additional default-on 0.170 features including `code_mode_host`, external/in-app browser, remote plugins, and skill discovery; OpenCode adds `--archived`; Gemini CLI adds `--extensions none` and dynamic model discovery via `--list-models`; Pi adds `--exclude-tools *` and `--offline`; Oh My Pi adds `--no-context-files` and `--no-pty`; Hermes adds `--max-turns 1`.
-- The updated built-in agents need recent CLI versions, since older ones may reject the new flags and every processing action with that agent then fails. Versions tested: Claude Code 2.1.328, GitHub Copilot 1.0.114 (older versions do not read the prompt from stdin with `-s`), Codex 0.170.0, OpenCode 2.3.2, Gemini CLI 0.69.0, Pi 1.5.2, Oh My Pi 19.0.0, and Hermes 0.21.3. Update your agent CLI if processing fails with an unknown option.
+- The built-in AI agents run with as little extra as each CLI allows: hooks, plugins, skills, project context files, browsers and telemetry are turned off, so a processing action only processes your text. GitHub Copilot reads the prompt from stdin, so other local users can no longer read it while it runs, and it now works in integrations such as the Omarchy dictation plugin. `ostt agent models gemini-cli` lists the models Gemini CLI offers.
+- The built-in agents need recent CLI versions: older ones may reject the new flags, and every processing action with that agent then fails. Tested versions: Claude Code 2.1.328, GitHub Copilot 1.0.114, Codex 0.170.0, OpenCode 2.3.2, Gemini CLI 0.69.0, Pi 1.5.2, Oh My Pi 19.0.0 and Hermes 0.21.3. If processing fails with an unknown option, update the agent's CLI.
+- Building from source needs Rust 1.89 or newer.
 
 ### Fixed
 
-- Verify local model SHA-256 checksums before moving downloads into place and delete mismatches immediately; reject remote registry entries with unsafe IDs, non-HTTPS URLs, or missing checksums.
-- Pass `{audio_path}` to external `command` providers through `OSTT_AUDIO_PATH`, so it becomes exactly the audio path wherever it appears: bare, in double quotes, or in single quotes such as `curl -F 'file=@{audio_path}'`. External commands get no stdin, and they and everything they start are stopped on timeout, cancellation, or a signal that ends ostt (Ctrl-C, closing the terminal).
-- Write stdin concurrently with reading stdout/stderr in bash processing actions, preventing pipe deadlocks on large transcripts, and stop the command and everything it started on timeout, cancellation, or a signal that ends ostt.
-- Return an error instead of silently overwriting all stored API keys when `~/.local/share/ostt/credentials` contains invalid TOML. Reading a key from such a file now also fails with that error instead of acting as if no key were saved.
-- Write `ostt.toml` updates atomically with 0600 permissions while preserving dotfiles symlinks, defer `umask(0o077)` until after `ostt completions install`, pass `--` to `notify-send`, redact `api_key` in `TranscriptionConfig` debug output, strip query strings from model download error logs, and choose a non-colliding XML delimiter if a transcript contains `</text>`.
-- Stop cloning the full recording PCM buffer on every UI frame (read only the trailing window), switch pause tracking to an atomic flag, support native `f32`/`i32`/`u16`/`i16` capture formats, pass `-nostdin` with atomic temp output to `ffmpeg`, map common encoder extensions (`libmp3lame`, `opus`, `pcm_*`), and fix recording history pruning to keep the 10 most recent files by modification time (never pruning the recording just saved).
-- Keep `SIGUSR1` handled after removing `recording.pid` so a late hotkey tap cannot kill ostt during audio encoding or transcription, verify the target process on Linux before signaling, and only remove `recording.pid` when it belongs to the current PID.
-- Return `logging::init_logging`'s `WorkerGuard` to the caller instead of holding it in a `static` so buffered log lines flush cleanly on process exit.
-- Emit Linux `evdev` numeric keycode pairs for `ydotool` 1.x (fixing GNOME Wayland auto-paste, #88), advertise standard UTF-8 MIME types in `wl-copy` (fixing non-ASCII paste in XWayland/Chromium/GTK), avoid corrupting image/binary clipboards during paste restore, preserve trailing newlines on restore, fix Hyprland focus-wait early return on transient unfocused state, and set `--title ostt` across all popup terminals.
-- Merge top-level flags before `ostt record` (e.g. `ostt -c record`) instead of dropping them, and update `replay`/`daemon` CLI help text.
-- Harden the local model daemon: acquire an exclusive `flock` lock before loading models, handle `SIGTERM`/`SIGINT` cleanly, verify PID ownership before unlinking socket/PID on exit, handle connections concurrently with frame size/timeout caps while serializing inference, resolve relative audio paths before sending them to the daemon, verify `expected_model_id` on transcription requests, wait for the old daemon to exit on reload, escape executable paths in systemd/launchd service files, and avoid in-process GPU double-loads on daemon inference errors.
-- Enable SQLite WAL mode with a 5-second `busy_timeout`, order history by monotonic `id DESC` (fixing DST fall-back ordering), and skip individual rows with invalid timestamps instead of failing the entire history view.
-- Centralize cloud transcription HTTP clients with `redirect::Policy::none()` (preventing custom headers such as ElevenLabs' `xi-api-key` from leaking across redirects), explicit connect/request timeouts honoring `timeout_secs` at both provider and model levels, async file reads, and inferred audio MIME types across all providers.
-- Parse ElevenLabs multichannel responses (`{ "transcripts": [...] }`) alongside single-channel responses (#103), enforce a single deadline with WebSocket Pong flushing in Berget realtime, and stop retrying non-retryable 4xx AssemblyAI upload errors.
+- Auto-paste on GNOME Wayland works with `ydotool` 1.x (#88).
+- Restoring your clipboard after auto-paste no longer corrupts an image or other non-text content you had copied, and keeps trailing newlines.
+- On Hyprland, auto-paste no longer gives up when the target window is briefly unfocused.
+- Every popup terminal opens with the window title `ostt`, so one window rule matches them all.
+- Pressing the recording hotkey again while ostt is encoding or transcribing no longer kills ostt.
+- Flags given before `record`, such as `ostt -c record`, are no longer ignored.
+- The recording screen no longer uses more CPU the longer you record.
+- Recording works with microphones that capture 32-bit float, 32-bit integer or unsigned 16-bit audio.
+- Custom encoders such as `libmp3lame`, `opus` and `pcm_s16le` save recordings with the right file extension.
+- ostt keeps your 10 most recent recordings by when they were saved, and `ostt retry` and `ostt replay` count from the newest one, also across daylight-saving and time-zone changes.
+- Transcription history stays in order when daylight-saving time ends, one damaged entry no longer hides the whole history, and several ostt instances can save to it at once without "database is locked" errors.
+- Local models are checked against their SHA-256 checksum before they are used, and a download that does not match is deleted. Models from the remote registry must come over HTTPS with a checksum.
+- The local model daemon:
+  - only loads models in one copy at a time
+  - stops cleanly on `SIGTERM` and Ctrl-C
+  - handles several requests at once
+  - refuses requests meant for a different model than the one it has loaded
+  - waits for the old daemon to exit when it reloads
+  - writes service files that work when the path to ostt contains spaces
+- `ostt transcribe clip.wav` with a relative path works when the daemon runs as a service in another folder.
+- When the daemon fails to transcribe, ostt reports the error instead of loading the model a second time itself, which could run out of GPU memory.
+- Cloud providers never pass your API key on to another server when they redirect a request.
+- `timeout_secs` works for every cloud provider and can also be set per model. Connecting to a provider gives up after 10 seconds.
+- Audio is uploaded with a content type that matches the file instead of always as one format.
+- ElevenLabs multichannel transcripts are read correctly (#103).
+- Berget realtime transcription stops at its deadline.
+- AssemblyAI no longer retries uploads the server rejected.
+- External `command` providers get `{audio_path}` as exactly the audio path wherever it appears: bare, in double quotes, or in single quotes such as `curl -F 'file=@{audio_path}'`. The command, and everything it starts, stops on a timeout, on cancellation, and when ostt is closed or interrupted.
+- Bash processing actions no longer hang on long transcripts. The command, and everything it starts, also stops on a timeout, on cancellation, and when ostt is closed or interrupted.
+- A transcript that contains `</text>` no longer breaks the prompt sent to a processing agent.
+- If `~/.local/share/ostt/credentials` is not valid TOML, ostt reports an error instead of acting as if no key were saved, and saving a key no longer replaces all your stored keys.
+- ostt writes `ostt.toml` in one step, so a crash cannot leave it half-written, and keeps it a link when it is linked from a dotfiles folder.
+- `ostt completions install` creates completion files with normal permissions again, not readable only by you.
+- API keys and the query strings of model download URLs, which can hold signed tokens, are kept out of logs.
+- Updated dependencies with published security advisories, including OpenSSL, rustls and the bundled SQLite.
 
 ## 0.0.35 - 2026-11-08
 
