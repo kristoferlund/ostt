@@ -33,9 +33,9 @@ pub(crate) fn selection_list<S: 'static, M: 'static>(
     .style(list_style)
     .row_height(row_height)
     // Enter acts on the row; there is nothing to mark as selected, so rows
-    // carry no marker, only a one-cell indent.
+    // carry no marker and start at the list's left edge.
     .paint_item(|_, row| {
-        Text::from_iter(row.label.lines().map(|line| Line::from(format!(" {line}"))))
+        Text::from_iter(row.label.lines().map(|line| Line::from(line.to_string())))
     })
 }
 

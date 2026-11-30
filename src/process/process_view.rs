@@ -59,8 +59,8 @@ fn run_picker(actions: &[ProcessAction]) -> Result<PickerResult> {
                 let descriptions = descriptions.clone();
                 list.paint_item(move |_, row| {
                     Text::from(vec![
-                        Line::styled(format!(" {}", row.label), name),
-                        Line::styled(format!(" {}", descriptions[row.index]), description),
+                        Line::styled(row.label.to_string(), name),
+                        Line::styled(descriptions[row.index].clone(), description),
                     ])
                 })
             } else {
