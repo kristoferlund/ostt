@@ -82,7 +82,7 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     };
 
     // Prune only after a real recording was saved so cancellation cannot mutate history.
-    recording_history::prune_old_recordings();
+    recording_history::prune_old_recordings(Some(&filepath));
 
     let transcription_context =
         crate::transcription::build_context(config, model_override, param_overrides)

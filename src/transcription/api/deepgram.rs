@@ -210,10 +210,7 @@ pub(super) async fn transcribe(
     audio_path: &Path,
 ) -> anyhow::Result<String> {
     let audio_data = super::client::read_audio_bytes(audio_path).await?;
-    let client = super::client::build_http_client(
-        config.timeout_secs,
-        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
-    )?;
+    let client = super::client::build_http_client(config.timeout_secs, None)?;
 
     // Build the API URL with query parameters
     let mut url = format!("{}?model={}", config.endpoint, config.model_id);

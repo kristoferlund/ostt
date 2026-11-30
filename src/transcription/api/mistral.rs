@@ -145,10 +145,7 @@ pub(super) async fn transcribe(
 
     let endpoint = &config.endpoint;
 
-    let client = super::client::build_http_client(
-        config.timeout_secs,
-        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
-    )?;
+    let client = super::client::build_http_client(config.timeout_secs, None)?;
 
     tracing::debug!(
         "Mistral API Call:\n  URL: {}\n  Method: POST\n  Headers:\n    Authorization: Bearer <redacted>\n    Content-Type: multipart/form-data\n  Body parameters: {}",
