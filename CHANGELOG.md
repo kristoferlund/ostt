@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Auto-paste on GNOME Wayland works with `ydotool` 1.x (#88).
+- ostt sends `ydotool` the paste keys as raw key codes instead of names such as `ctrl+v` (#88).
 - Restoring your clipboard after auto-paste no longer corrupts an image or other non-text content you had copied, and keeps trailing newlines.
 - On Hyprland, auto-paste no longer gives up when the target window is briefly unfocused.
 - Every popup terminal opens with the window title `ostt`, so one window rule matches them all.
