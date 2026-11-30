@@ -88,12 +88,9 @@ pub(super) async fn transcribe(
 
     // A self-hosted server may redirect (e.g. on a trailing slash); reqwest
     // drops the Authorization header when a redirect leaves the host.
-    let client = super::client::client_builder(
-        config.timeout_secs,
-        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
-    )
-    .build()
-    .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
+    let client = super::client::client_builder(config.timeout_secs, None)
+        .build()
+        .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {e}"))?;
 
     tracing::debug!(
         "OpenAI-compatible HTTP transcription:\n  URL: {}\n  Body parameters: {}",

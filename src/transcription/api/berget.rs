@@ -159,7 +159,7 @@ pub(super) async fn transcribe(
     if config.model_id == "klang/pianissimo" {
         return super::berget_realtime::transcribe(config, audio_path).await;
     }
-    let client = super::client::build_http_client(config.timeout_secs, 30 * 60)?;
+    let client = super::client::build_http_client(config.timeout_secs, Some(30 * 60))?;
     let file_part = super::client::read_audio_part(audio_path).await?;
 
     let mut form = reqwest::multipart::Form::new()

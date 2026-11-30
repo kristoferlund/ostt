@@ -107,10 +107,7 @@ pub(super) async fn transcribe(
     config: &TranscriptionConfig,
     audio_path: &Path,
 ) -> anyhow::Result<String> {
-    let client = super::client::build_http_client(
-        config.timeout_secs,
-        super::client::DEFAULT_CLOUD_TIMEOUT_SECS,
-    )?;
+    let client = super::client::build_http_client(config.timeout_secs, None)?;
     let file_part = super::client::read_audio_part(audio_path).await?;
 
     let mut form = reqwest::multipart::Form::new()

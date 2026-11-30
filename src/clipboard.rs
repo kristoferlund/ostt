@@ -59,12 +59,14 @@ fn write_clipboard(text: &str, trim_newline: bool) -> anyhow::Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
         if std::env::var("WAYLAND_DISPLAY").is_ok() {
-            // Omit `--type text/plain` so wl-copy advertises UTF-8 MIME types
-            // (`text/plain;charset=utf-8`, `UTF8_STRING`, etc.) for XWayland/GTK/Chromium.
+            // Specify UTF-8 plain text explicitly: wl-copy advertises UTF-8
+            // targets (`text/plain;charset=utf-8`, `UTF8_STRING`, etc.) for
+            // XWayland/GTK/Chromium while bypassing xdg-mime content sniffing
+            // (which would misclassify XML/SVG/HTML/empty strings).
             let args: &[&str] = if trim_newline {
-                &["--trim-newline"]
+                &["--type", "text/plain;charset=utf-8", "--trim-newline"]
             } else {
-                &[]
+                &["--type", "text/plain;charset=utf-8"]
             };
             match write_command("wl-copy", args, text) {
                 Ok(()) => return Ok(()),

@@ -210,7 +210,7 @@ pub(super) async fn transcribe(
     let audio_data = super::client::read_audio_bytes(audio_path).await?;
 
     // Configure client with timeouts and no redirects
-    let client = super::client::build_http_client(config.timeout_secs, 60)?;
+    let client = super::client::build_http_client(config.timeout_secs, Some(60))?;
 
     let base_url = &config.endpoint;
 

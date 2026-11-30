@@ -6,7 +6,7 @@
 //! All functions are non-fatal: if the daemon is unreachable the caller should
 //! fall back to direct (in-process) transcription.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -138,14 +138,16 @@ pub async fn request_transcription(
     audio_path: &Path,
     config: &LocalTranscriptionConfig,
 ) -> Result<String, DaemonTranscriptionError> {
-    let audio_path_str = audio_path.to_str().ok_or_else(|| {
+    let resolved_path =
+        resolve_daemon_audio_path(audio_path).map_err(DaemonTranscriptionError::Failed)?;
+    let audio_path_str = resolved_path.to_str().ok_or_else(|| {
         DaemonTranscriptionError::Failed(anyhow!("audio path is not valid UTF-8"))
     })?;
     let mut stream = UnixStream::connect(daemon_socket_path())
         .await
         .context("could not connect to daemon socket")
         .map_err(DaemonTranscriptionError::Unavailable)?;
-    let limit = transcription_timeout(audio_path);
+    let limit = transcription_timeout(&resolved_path);
     let resp = timeout(
         limit,
         send(
@@ -176,6 +178,21 @@ pub async fn request_transcription(
         } else {
             Err(DaemonTranscriptionError::Failed(anyhow!(message)))
         }
+    }
+}
+
+/// Resolves `audio_path` to an absolute path so a daemon running in a different
+/// working directory (e.g. under systemd/launchd) opens the exact same file.
+fn resolve_daemon_audio_path(audio_path: &Path) -> anyhow::Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(audio_path) {
+        return Ok(canonical);
+    }
+    if audio_path.is_absolute() {
+        Ok(audio_path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .context("could not determine current working directory")?
+            .join(audio_path))
     }
 }
 
@@ -325,5 +342,25 @@ mod tests {
             transcription_timeout(&dir.path().join("missing.wav")),
             Duration::from_secs(120)
         );
+    }
+
+    /// The daemon often runs in a different working directory (e.g. systemd or
+    /// launchd), so relative paths from `ostt transcribe clip.wav` must be
+    /// resolved to absolute paths before sending over the socket.
+    #[test]
+    fn resolve_daemon_audio_path_makes_relative_paths_absolute() {
+        let rel = Path::new("Cargo.toml");
+        let resolved = resolve_daemon_audio_path(rel).unwrap();
+        assert!(resolved.is_absolute(), "got {}", resolved.display());
+        assert!(resolved.ends_with("Cargo.toml"));
+
+        let missing_rel = Path::new("nonexistent-ostt-clip.wav");
+        let resolved_missing = resolve_daemon_audio_path(missing_rel).unwrap();
+        assert!(
+            resolved_missing.is_absolute(),
+            "got {}",
+            resolved_missing.display()
+        );
+        assert!(resolved_missing.ends_with("nonexistent-ostt-clip.wav"));
     }
 }
