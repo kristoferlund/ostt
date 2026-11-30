@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.0.36 - 2026-11-30
+
 ### Added
 
 - Cloud model: ElevenLabs `scribe_v3`, the successor to Scribe v2. It takes every Scribe v2 param, plus `numbers_format` (`digits` or `words`) and `secondary_language_codes` for audio with more than one language, which needs `language_code` set. Scribe v2 stays available, now labelled as the previous generation, and no default changes.
@@ -18,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The built-in AI agents run with as little extra as each CLI allows: hooks, plugins, skills, project context files, browsers and telemetry are turned off, so a processing action only processes your text. GitHub Copilot reads the prompt from stdin, so other local users can no longer read it while it runs, and it now works in integrations such as the Omarchy dictation plugin. `ostt agent models gemini-cli` lists the models Gemini CLI offers.
 - The built-in agents need recent CLI versions: older ones may reject the new flags, and every processing action with that agent then fails. Tested versions: Claude Code 2.1.328, GitHub Copilot 1.0.114, Codex 0.170.0, OpenCode 2.3.2, Gemini CLI 0.69.0, Pi 1.5.2, Oh My Pi 19.0.0 and Hermes 0.21.3. If processing fails with an unknown option, update the agent's CLI.
 - Building from source needs Rust 1.89 or newer.
+- Lists in the history, process, keyword and replacement screens start at the left edge, and history dates are dimmer so the transcription stands out.
 
 ### Fixed
 
