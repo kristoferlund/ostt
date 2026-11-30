@@ -30,7 +30,7 @@ whisper-vulkan = ["vulkan"]
 # Terminal UI
 ratatui = { version = "0.30.2", default-features = false, features = ["layout-cache", "std"] }
 ratcn = { version = "0.0.6", features = ["termina"] }
-cliclack = "0.3.0"
+cliclack = "0.5"
 console = "0.15.8"
 
 # CLI argument parsing
