@@ -33,9 +33,16 @@ pub async fn handle_daemon_run(
 ) -> anyhow::Result<()> {
     // model_id may be overridden by the caller (e.g. spawn_daemon_process passes it),
     // but falls back to the config active model for service-managed invocations.
-    let model_id = model_id
-        .or_else(active_local_model)
-        .ok_or_else(|| anyhow!("No active local model configured. Run 'ostt model' first."))?;
+    let Some(model_id) = model_id.or_else(active_local_model) else {
+        // A cloud model is selected: nothing to keep loaded. Exit cleanly, so
+        // the service (Restart=on-failure, or launchd's KeepAlive on failure)
+        // stays stopped instead of restarting every few seconds. Transcribing
+        // with a local model later starts the daemon on demand.
+        let message = "No local model is selected, so the daemon has nothing to load.";
+        tracing::info!("daemon: {message}");
+        eprintln!("{message}");
+        return Ok(());
+    };
     crate::transcription::daemon::run(&model_id, idle_timeout_secs).await
 }
 

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The background daemon no longer restarts every few seconds while a cloud model is selected. Its service started it, it failed because there was no local model to load, and the service started it again. It now exits cleanly and stays stopped. Choosing a local model later starts it again on the next transcription.
 - `ostt completions install zsh` writes to `/usr/local/share/zsh/site-functions` on Linux too, not `/usr/share/zsh/site-functions`. A copy there that no package owns made pacman refuse to install the OSTT packages ("exists in filesystem"). If you installed zsh completions this way before, remove the old file with `sudo rm /usr/share/zsh/site-functions/_ostt` before installing an OSTT package.
 
 ## 0.0.36 - 2026-11-30
