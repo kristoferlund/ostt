@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.0.37 - 2026-12-02
+
 ### Added
 
 - `ostt process - ACTION` processes text read from stdin instead of a history entry, e.g. `echo "some text" | ostt process - clean`. Integrations that transcribe and then process, such as the Omarchy dictation plugin, use it to process exactly the text they have, even if another transcription is saved in between.
