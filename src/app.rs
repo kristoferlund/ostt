@@ -324,7 +324,8 @@ enum Commands {
     )]
     #[command(visible_alias = "p")]
     Process {
-        /// History index or action ID
+        /// History index, action ID, or - to read the text from stdin (then
+        /// ACTION is required)
         #[arg(value_name = "INDEX_OR_ACTION")]
         index_or_action: Option<String>,
 
@@ -632,20 +633,26 @@ fn check_top_level_attach(cli: &Cli) -> anyhow::Result<()> {
 fn resolve_process_args(
     index_or_action: Option<String>,
     action: Option<String>,
-) -> Result<(Option<usize>, Option<String>), anyhow::Error> {
+) -> Result<(commands::process::ProcessSource, Option<String>), anyhow::Error> {
+    use commands::process::ProcessSource;
     match (index_or_action, action) {
-        (None, None) => Ok((None, None)),
+        (None, None) => Ok((ProcessSource::History(None), None)),
+        // The action picker needs the terminal, which stdin no longer is.
+        (Some(first), None) if first == "-" => Err(anyhow!(
+            "Processing text from stdin needs an action: 'ostt process - ACTION'."
+        )),
         (Some(first), None) => match first.parse::<usize>() {
-            Ok(index) => Ok((Some(index), None)),
-            Err(_) => Ok((None, Some(first))),
+            Ok(index) => Ok((ProcessSource::History(Some(index)), None)),
+            Err(_) => Ok((ProcessSource::History(None), Some(first))),
         },
+        (Some(first), Some(action)) if first == "-" => Ok((ProcessSource::Stdin, Some(action))),
         (Some(first), Some(action)) => {
             let index = first.parse::<usize>().map_err(|_| {
                 anyhow!(
-                    "Invalid process arguments. Use 'ostt process [INDEX] [ACTION]' or 'ostt process [ACTION]'."
+                    "Invalid process arguments. Use 'ostt process [INDEX] [ACTION]', 'ostt process [ACTION]' or 'ostt process - ACTION'."
                 )
             })?;
-            Ok((Some(index), Some(action)))
+            Ok((ProcessSource::History(Some(index)), Some(action)))
         }
         (None, Some(_)) => unreachable!("clap cannot populate the second positional first"),
     }
@@ -988,10 +995,10 @@ pub async fn run() -> Result<(), anyhow::Error> {
             ..
         }) => {
             ensure_single_output_mode(clipboard, paste, output.as_ref())?;
-            let (index, action) = resolve_process_args(index_or_action, action)?;
+            let (source, action) = resolve_process_args(index_or_action, action)?;
             commands::handle_process(
                 &config_data,
-                index,
+                source,
                 action,
                 clipboard,
                 paste,
@@ -1309,6 +1316,34 @@ mod tests {
             }
             _ => panic!("expected launch command"),
         }
+    }
+
+    #[test]
+    fn process_reads_stdin_with_a_dash_and_an_action() {
+        use commands::process::ProcessSource;
+        let cli =
+            Cli::try_parse_from(["ostt", "process", "-", "clean", "--paste"]).expect("parse cli");
+        let Some(Commands::Process {
+            index_or_action,
+            action,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected process command");
+        };
+        assert_eq!(
+            resolve_process_args(index_or_action, action).unwrap(),
+            (ProcessSource::Stdin, Some("clean".to_string()))
+        );
+        assert!(resolve_process_args(Some("-".into()), None).is_err());
+        assert_eq!(
+            resolve_process_args(Some("3".into()), Some("clean".into())).unwrap(),
+            (ProcessSource::History(Some(3)), Some("clean".to_string()))
+        );
+        assert_eq!(
+            resolve_process_args(Some("clean".into()), None).unwrap(),
+            (ProcessSource::History(None), Some("clean".to_string()))
+        );
     }
 
     #[test]

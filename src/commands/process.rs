@@ -1,7 +1,7 @@
-//! Post-process a transcription from history.
+//! Post-process a transcription from history, or text read from stdin.
 //!
-//! Loads a transcription from history, optionally shows the action picker,
-//! executes the selected action, and outputs the result.
+//! Loads the text, optionally shows the action picker, executes the selected
+//! action, and outputs the result.
 
 use super::output;
 use crate::config;
@@ -9,20 +9,33 @@ use crate::history::HistoryManager;
 use crate::keywords;
 use crate::process;
 
-/// Handles post-processing of an existing transcription from history.
+use std::io::Read;
+
+/// Where `ostt process` gets the text it processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessSource {
+    /// A history entry: 1 = most recent, None = most recent.
+    History(Option<usize>),
+    /// Text read from stdin (`ostt process - ACTION`). History is not read,
+    /// so text that another transcription saved meanwhile cannot be
+    /// processed by mistake.
+    Stdin,
+}
+
+/// Handles post-processing of a transcription from history or of text on stdin.
 ///
-/// Loads a transcription by index, selects a processing action (via picker or
-/// direct ID), executes the action, saves the result, and outputs it.
+/// Loads the text, selects a processing action (via picker or direct ID),
+/// executes the action, and outputs the result.
 ///
 /// # Arguments
-/// * `index` - History index (1 = most recent, None = most recent)
+/// * `source` - A history entry, or stdin
 /// * `action_id` - Optional positional action ID to skip the picker
 /// * `clipboard` - If true, copy result to clipboard instead of stdout
 /// * `output_file` - Optional file path to write result to instead of stdout
 /// * `attachment` - Optional image passed to an AI action along with the text
 pub async fn handle_process(
     config_data: &config::OsttConfig,
-    index: Option<usize>,
+    source: ProcessSource,
     action_id: Option<String>,
     clipboard: bool,
     paste: bool,
@@ -37,18 +50,28 @@ pub async fn handle_process(
         ));
     }
 
-    // Load transcription from history
-    let data_dir = crate::app_dirs::data_dir();
-
-    let mut history_manager = HistoryManager::new(&data_dir)?;
-    let n = index.unwrap_or(1);
-    let transcription = history_manager
-        .get_transcription_by_index(n)?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "No transcription found at index {n}. Use 'ostt history' to see available transcriptions."
-            )
-        })?;
+    let (text, described) = match source {
+        ProcessSource::History(index) => {
+            let data_dir = crate::app_dirs::data_dir();
+            let mut history_manager = HistoryManager::new(&data_dir)?;
+            let n = index.unwrap_or(1);
+            let transcription = history_manager
+                .get_transcription_by_index(n)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "No transcription found at index {n}. Use 'ostt history' to see available transcriptions."
+                    )
+                })?;
+            (transcription.text, format!("transcription #{n}"))
+        }
+        ProcessSource::Stdin => {
+            let mut input = String::new();
+            std::io::stdin()
+                .read_to_string(&mut input)
+                .map_err(|e| anyhow::anyhow!("Could not read the text from stdin: {e}"))?;
+            (stdin_text(input)?, "text from stdin".to_string())
+        }
+    };
 
     // Determine which action to use and whether the picker was shown
     let (action, picker_was_shown) = if let Some(ref id) = action_id {
@@ -79,7 +102,7 @@ pub async fn handle_process(
         }
     };
 
-    tracing::info!("Executing action '{}' on transcription #{}", action.id, n);
+    tracing::info!("Executing action '{}' on {described}", action.id);
 
     // Load keywords
     let keywords = keywords::load_keywords()?;
@@ -90,7 +113,7 @@ pub async fn handle_process(
         match process::execute_action_with_animation(
             &config_data.process.agents,
             &action,
-            &transcription.text,
+            &text,
             &keywords,
             attachment,
         )
@@ -106,7 +129,7 @@ pub async fn handle_process(
         process::execute_action(
             &config_data.process.agents,
             &action,
-            &transcription.text,
+            &text,
             &keywords,
             attachment,
         )
@@ -173,4 +196,36 @@ pub fn handle_process_list(
     }
 
     Ok(())
+}
+
+/// The text to process from what was read on stdin: without the trailing
+/// newline a shell pipeline adds, and an error if nothing is left.
+fn stdin_text(mut input: String) -> Result<String, anyhow::Error> {
+    while input.ends_with('\n') || input.ends_with('\r') {
+        input.pop();
+    }
+    if input.trim().is_empty() {
+        return Err(anyhow::anyhow!("No text to process: stdin was empty."));
+    }
+    Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stdin_text;
+
+    #[test]
+    fn stdin_text_drops_trailing_newlines_only() {
+        assert_eq!(
+            stdin_text("  Hello\nworld\n\r\n".into()).unwrap(),
+            "  Hello\nworld"
+        );
+        assert_eq!(stdin_text("Hello".into()).unwrap(), "Hello");
+    }
+
+    #[test]
+    fn stdin_text_rejects_empty_input() {
+        assert!(stdin_text(String::new()).is_err());
+        assert!(stdin_text(" \n\n".into()).is_err());
+    }
 }
