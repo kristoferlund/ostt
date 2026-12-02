@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ostt process - ACTION` processes text read from stdin instead of a history entry, e.g. `echo "some text" | ostt process - clean`. Integrations that transcribe and then process, such as the Omarchy dictation plugin, use it to process exactly the text they have, even if another transcription is saved in between.
+
 ### Fixed
 
 - The background daemon no longer restarts every few seconds while a cloud model is selected. Its service started it, it failed because there was no local model to load, and the service started it again. It now exits cleanly and stays stopped. Choosing a local model later starts it again on the next transcription.

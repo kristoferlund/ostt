@@ -97,6 +97,7 @@ ostt process                  # Process most recent history item, show picker
 ostt process clean            # Process most recent history item with clean action
 ostt process 3 clean -c       # Process history item #3 with clean action
 ostt process clean --attach screen.png  # Send an image to the AI action too
+echo "some text" | ostt process - clean  # Process text from stdin, not history
 ostt process list             # List configured actions
 ostt agent list               # List the agents AI actions can run
 ```
