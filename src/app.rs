@@ -1058,13 +1058,11 @@ pub async fn run() -> Result<(), anyhow::Error> {
 fn completion_dir(shell: Shell) -> PathBuf {
     match shell {
         Shell::Bash => PathBuf::from("/etc/bash_completion.d"),
-        Shell::Zsh => {
-            if cfg!(target_os = "macos") {
-                PathBuf::from("/usr/local/share/zsh/site-functions")
-            } else {
-                PathBuf::from("/usr/share/zsh/site-functions")
-            }
-        }
+        // /usr/local, not /usr/share: the OSTT packages ship
+        // /usr/share/zsh/site-functions/_ostt, and a copy there that no
+        // package owns makes pacman refuse to install them. zsh searches
+        // /usr/local/share/zsh/site-functions by default.
+        Shell::Zsh => PathBuf::from("/usr/local/share/zsh/site-functions"),
         Shell::Fish => {
             let home = env::var("HOME").unwrap_or_else(|_| "/root".to_string());
             PathBuf::from(home).join(".config/fish/completions")
@@ -1103,6 +1101,14 @@ fn ensure_single_output_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zsh_completions_install_outside_package_owned_folders() {
+        assert_eq!(
+            completion_dir(Shell::Zsh),
+            PathBuf::from("/usr/local/share/zsh/site-functions")
+        );
+    }
 
     /// Runs `test` with an isolated, empty config directory.
     fn with_config_dir(test: impl FnOnce(&std::path::Path)) {
