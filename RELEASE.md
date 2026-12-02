@@ -7,6 +7,7 @@ Assumptions:
 - Run commands from the main repository at `../ostt` unless another path is shown.
 - The documentation repository is checked out at sibling path `../ostt-web`.
 - The AUR repositories are checked out at sibling paths `../aur-ostt`, `../aur-ostt-bin`, `../aur-ostt-cuda-bin`, and `../aur-ostt-vulkan-bin`.
+- The Omarchy package repository is checked out at sibling path `../omarchy-pkgs`, with `origin` pointing at `omacom/omarchy-pkgs` and `fork` at `kristoferlund/omarchy-pkgs`.
 - The Homebrew tap is updated by the GitHub release workflow.
 
 ## Release Targets
@@ -21,6 +22,7 @@ Every release must update or verify these targets:
 - AUR CPU binary package: `../aur-ostt-bin`
 - AUR CUDA binary package: `../aur-ostt-cuda-bin`
 - AUR Vulkan binary package: `../aur-ostt-vulkan-bin`
+- Omarchy package recipes: `ostt-bin`, `ostt-cuda-bin` and `ostt-vulkan-bin` in `../omarchy-pkgs`
 
 ## 1. Prepare Main Release
 
@@ -271,6 +273,25 @@ sha256sum ostt-<VERSION>-vulkan.tar.gz
 
 Update each sibling AUR repository.
 
+The three binary packages also ship shell completion files (`ostt.bash`,
+`_ostt`, `ostt.fish`) as separate sources. They are not generated at build
+time, so regenerate them from the new release binary every release; otherwise
+the packages ship completions from an older version. The files are identical in
+all three packages:
+
+Run this from `../ostt`:
+
+```bash
+tmp=/tmp/opencode/aur-ostt-<VERSION>
+tar -xzf "$tmp/ostt-x86_64-unknown-linux-gnu.tar.gz" -C "$tmp"
+bin="$tmp/ostt-x86_64-unknown-linux-gnu/ostt"
+for repo in ../aur-ostt-bin ../aur-ostt-cuda-bin ../aur-ostt-vulkan-bin; do
+  "$bin" completions bash > "$repo/ostt.bash"
+  "$bin" completions zsh  > "$repo/_ostt"
+  "$bin" completions fish > "$repo/ostt.fish"
+done
+```
+
 For `../aur-ostt`:
 
 - Set `pkgver=<VERSION>` in `PKGBUILD`
@@ -281,11 +302,13 @@ For `../aur-ostt-bin`:
 - Set `pkgver=<VERSION>` in `PKGBUILD`
 - Set `sha256sums_x86_64` to the CPU x86_64 archive checksum
 - Set `sha256sums_aarch64` to the CPU aarch64 archive checksum
+- Update the `sha256sums` entries for the regenerated completion files
 
 For `../aur-ostt-cuda-bin`:
 
 - Set `pkgver=<VERSION>` in `PKGBUILD`
 - Set the first `sha256sums` entry to the **cuda13** archive checksum
+- Update the `sha256sums` entries for the regenerated completion files
 
 Arch has no CUDA 12 in its official repositories, so Maxwell, Pascal, and Volta
 users are not served by this package; point them at `ostt-vulkan-bin`.
@@ -294,6 +317,15 @@ For `../aur-ostt-vulkan-bin`:
 
 - Set `pkgver=<VERSION>` in `PKGBUILD`
 - Set the first `sha256sums` entry to the Vulkan archive checksum
+- Update the `sha256sums` entries for the regenerated completion files
+
+`updpkgsums` (from `pacman-contrib`) recomputes every checksum in a PKGBUILD,
+including the completion files and `LICENSE`. With
+`SRCDEST="/tmp/opencode/aur-ostt-<VERSION>"` it reuses the downloads from step
+7. Compare its archive checksums with step 7 before committing.
+
+Keep `options=('!debug')` in every AUR PKGBUILD, so `yay` does not also build
+and install `-debug` packages (`../aur-ostt` uses `('!lto' '!debug')`).
 
 Regenerate `.SRCINFO` in each AUR repository:
 
@@ -331,6 +363,12 @@ git add PKGBUILD .SRCINFO
 git commit -m "Update to <VERSION>"
 ```
 
+In the binary package repositories, also add the regenerated completions:
+
+```bash
+git add PKGBUILD .SRCINFO ostt.bash _ostt ostt.fish
+```
+
 Push `../aur-ostt` to AUR:
 
 ```bash
@@ -350,7 +388,36 @@ Do this for:
 - `../aur-ostt-cuda-bin`
 - `../aur-ostt-vulkan-bin`
 
-## 11. Confirm Final State
+## 11. Update The Omarchy Package Recipes
+
+Omarchy installs OSTT from its own package repository, `omacom/omarchy-pkgs`,
+not from the AUR. Its recipes for `ostt-bin`, `ostt-cuda-bin` and
+`ostt-vulkan-bin` live in `pkgbuilds/<package>/PKGBUILD`. They generate
+completions at build time, so only the version and the archive checksums
+change. Use the checksums from step 7.
+
+While the recipes are still open pull requests (`ostt-bin` #1986,
+`ostt-vulkan-bin` #4256, `ostt-cuda-bin` #4257, each on a branch
+`add-<package>` in `fork`), update each branch:
+
+```bash
+cd ../omarchy-pkgs
+git checkout add-ostt-bin
+# set pkgver=<VERSION> and the sha256sums in pkgbuilds/ostt-bin/PKGBUILD
+git add pkgbuilds/ostt-bin/PKGBUILD
+git commit -m "ostt-bin: update to <VERSION>"
+git push fork add-ostt-bin
+```
+
+Repeat for `ostt-cuda-bin` and `ostt-vulkan-bin`, then update the version in
+each pull request's description if it names one. Build leftovers in
+`pkgbuilds/ostt-*` make the repository's checks fail; remove them with
+`git clean -fdXq pkgbuilds/ostt-*` first.
+
+Once the recipes are merged, update them on a new branch from `origin/main`
+and open one pull request for the three packages.
+
+## 12. Confirm Final State
 
 Confirm the main release:
 
@@ -391,3 +458,14 @@ git rev-parse origin/master
 ```
 
 If `HEAD` and `origin/master` match the new release commit, wait for AUR metadata to refresh before making any extra commits.
+
+Confirm the Omarchy package recipes name the new version:
+
+```bash
+cd ../omarchy-pkgs
+for p in ostt-bin ostt-cuda-bin ostt-vulkan-bin; do
+  git show "fork/add-$p:pkgbuilds/$p/PKGBUILD" | grep '^pkgver'
+done
+```
+
+After the recipes are merged, check `origin/main` instead.
