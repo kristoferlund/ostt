@@ -1,0 +1,7 @@
+[toolchain]
+# Pinned so local builds, agents and CI run the same compiler and clippy lints.
+# Keep in sync with .github/workflows/ci.yml. Users building from source are
+# not bound by this file (only rustup reads it); the minimum supported Rust
+# version is `rust-version` in Cargo.toml.
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
