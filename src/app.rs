@@ -229,21 +229,37 @@ enum Commands {
         format: OutputFormat,
     },
 
-    /// Transcribe a pre-recorded audio file
+    /// Transcribe a pre-recorded audio file or audio on stdin
     ///
-    /// Transcribe an existing audio file using the configured provider/model.
-    /// Supports the same output options as record and retry.
+    /// Transcribe an existing audio file, or pass '-' to read audio from stdin,
+    /// using the configured provider/model. Supports the same output options as
+    /// record and retry.
     ///
     /// Examples:
     ///   ostt transcribe recording.ogg
     ///   ostt transcribe voice-memo.mp3 -c
     ///   ostt transcribe meeting.wav -o transcript.txt
     ///   ostt transcribe audio.ogg | grep keyword
+    ///   ostt transcribe - < recording.wav
+    ///   ostt transcribe - --input-format s16le --sample-rate 16000 < raw.pcm
     #[command(visible_alias = "t")]
     Transcribe {
-        /// Path to the audio file to transcribe
+        /// Path to the audio file to transcribe, or '-' to read audio from stdin
         #[arg(value_name = "FILE")]
         file: PathBuf,
+
+        /// Raw audio input format (omit for encoded container formats like WAV, MP3, OGG)
+        #[arg(long, value_enum)]
+        input_format: Option<commands::transcribe::AudioInputFormat>,
+
+        /// Sample rate in Hz for raw PCM input (default: 16000, mono)
+        #[arg(
+            long,
+            value_name = "HZ",
+            requires = "input_format",
+            value_parser = parse_sample_rate
+        )]
+        sample_rate: Option<u32>,
 
         /// Copy transcription to clipboard instead of stdout
         #[arg(short, long)]
@@ -657,6 +673,19 @@ enum AuthCommand {
     Status,
 }
 
+fn parse_sample_rate(value: &str) -> Result<u32, String> {
+    let rate: u32 = value
+        .parse()
+        .map_err(|_| format!("invalid sample rate '{value}': expected a positive integer in Hz"))?;
+    if rate == 0 || rate > commands::transcribe::MAX_PCM_SAMPLE_RATE {
+        return Err(format!(
+            "sample rate must be between 1 and {} Hz",
+            commands::transcribe::MAX_PCM_SAMPLE_RATE
+        ));
+    }
+    Ok(rate)
+}
+
 /// Parses `--attach`: the file must exist and be a supported image. The path
 /// is made absolute, as `ostt launch` passes it to a popup that may start in
 /// another directory.
@@ -783,6 +812,17 @@ fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Erro
         return Err(Cli::command().error(
             clap::error::ErrorKind::ArgumentConflict,
             "Cannot combine --format json with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
+        ));
+    }
+
+    if matches!(
+        &cli.command,
+        Some(Commands::Transcribe { file, .. }) if file == std::path::Path::new("-")
+    ) && process == Some("")
+    {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "Cannot combine stdin audio ('-') with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
         ));
     }
 
@@ -1165,6 +1205,8 @@ pub async fn run() -> Result<(), anyhow::Error> {
         }
         Some(Commands::Transcribe {
             file,
+            input_format,
+            sample_rate,
             clipboard,
             paste,
             output,
@@ -1183,6 +1225,8 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 &config_data,
                 commands::transcribe::TranscribeOptions {
                     file,
+                    input_format,
+                    sample_rate,
                     clipboard,
                     paste,
                     output_file: output,
@@ -2039,5 +2083,91 @@ mod tests {
         ])
         .expect("parse cli");
         assert!(cli_uses_json(&cli));
+    }
+
+    #[test]
+    fn cli_transcribe_accepts_stdin_and_raw_pcm_flags() {
+        let cli = Cli::try_parse_from(["ostt", "transcribe", "-"]).expect("parse stdin transcribe");
+        validate_cli(&cli).expect("stdin without picker is valid");
+        match cli.command {
+            Some(Commands::Transcribe {
+                file,
+                input_format,
+                sample_rate,
+                ..
+            }) => {
+                assert_eq!(file, PathBuf::from("-"));
+                assert_eq!(input_format, None);
+                assert_eq!(sample_rate, None);
+            }
+            _ => panic!("expected transcribe command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "ostt",
+            "transcribe",
+            "-",
+            "--input-format",
+            "s16le",
+            "--sample-rate",
+            "48000",
+            "-p",
+            "clean",
+            "--format",
+            "json",
+        ])
+        .expect("parse raw pcm transcribe");
+        validate_cli(&cli).expect("raw pcm transcribe with named action is valid");
+        match cli.command {
+            Some(Commands::Transcribe {
+                file,
+                input_format,
+                sample_rate,
+                process,
+                format,
+                ..
+            }) => {
+                assert_eq!(file, PathBuf::from("-"));
+                assert_eq!(
+                    input_format,
+                    Some(commands::transcribe::AudioInputFormat::S16le)
+                );
+                assert_eq!(sample_rate, Some(48_000));
+                assert_eq!(process.as_deref(), Some("clean"));
+                assert_eq!(format, OutputFormat::Json);
+            }
+            _ => panic!("expected transcribe command"),
+        }
+
+        // `--sample-rate` requires `--input-format`.
+        assert!(
+            Cli::try_parse_from(["ostt", "transcribe", "-", "--sample-rate", "16000"]).is_err()
+        );
+        // `--sample-rate 0` and excessively high rates are rejected.
+        assert!(Cli::try_parse_from([
+            "ostt",
+            "transcribe",
+            "-",
+            "--input-format",
+            "s16le",
+            "--sample-rate",
+            "0",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "ostt",
+            "transcribe",
+            "-",
+            "--input-format",
+            "s16le",
+            "--sample-rate",
+            "3000000000",
+        ])
+        .is_err());
+        // Unknown `--input-format` is rejected.
+        assert!(Cli::try_parse_from(["ostt", "transcribe", "-", "--input-format", "mp3"]).is_err());
+        // Interactive action picker (`-p` with no action) is rejected with stdin.
+        let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "-p"]).expect("parse cli");
+        assert!(validate_cli(&cli).is_err());
     }
 }
