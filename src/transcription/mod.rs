@@ -27,11 +27,11 @@ pub fn config_for_selected_model(
 ) -> anyhow::Result<TranscriptionConfig> {
     let provider =
         TranscriptionProvider::from_id(&selected_model.provider_id).ok_or_else(|| {
-            anyhow::anyhow!(
+            crate::error::ModelNotFound(format!(
                 "Unknown provider '{}'. Supported providers: {}.",
                 selected_model.provider_id,
                 TranscriptionProvider::supported_ids().join(", ")
-            )
+            ))
         })?;
 
     if provider.is_local() {
@@ -72,15 +72,15 @@ pub fn config_for_selected_model(
     }
 
     let model = find_model(&selected_model.provider_id, &selected_model.model_id).ok_or_else(|| {
-        anyhow::anyhow!(
+        crate::error::ModelNotFound(format!(
             "Unknown model '{}' for provider '{}'. Please run 'ostt model' to select a supported model.",
             selected_model.model_id,
             selected_model.provider_id
-        )
+        ))
     })?;
 
     let api_key = crate::config::get_api_key(&selected_model.provider_id)?
-        .ok_or_else(|| anyhow::anyhow!(missing_api_key_guidance(provider.name())))?;
+        .ok_or_else(|| crate::error::MissingApiKey(missing_api_key_guidance(provider.name())))?;
 
     let mut config = TranscriptionConfig::new_cloud(
         provider,
@@ -119,12 +119,12 @@ fn external_profile_config<'a>(
         .get(&selected_model.provider_id)
         .and_then(|provider| provider.models.get(&selected_model.model_id))
         .ok_or_else(|| {
-            anyhow::anyhow!(
+            crate::error::ModelNotFound(format!(
                 "Unknown external profile: {}/{}",
-                selected_model.provider_id,
-                selected_model.model_id
-            )
+                selected_model.provider_id, selected_model.model_id
+            ))
         })
+        .map_err(Into::into)
 }
 
 fn missing_api_key_guidance(provider_name: &str) -> String {

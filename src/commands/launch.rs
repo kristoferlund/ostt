@@ -173,6 +173,9 @@ fn ostt_binary_path() -> anyhow::Result<String> {
 }
 
 fn report_launch_failure(message: &str) {
+    if crate::error::json_errors_enabled() {
+        return;
+    }
     eprintln!("Error: {message}");
     notify_error(LAUNCH_FAILURE_TITLE, message);
 }

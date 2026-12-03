@@ -4,6 +4,9 @@ use std::io::{self, IsTerminal, Write};
 use std::process::{Command, Stdio};
 
 pub(crate) fn notify_error(title: &str, message: &str) {
+    if crate::error::json_errors_enabled() {
+        return;
+    }
     if let Err(err) = try_notify_error(title, message) {
         tracing::debug!("Notification failed: {err}");
         eprintln!("{title}: {message}");
