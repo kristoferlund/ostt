@@ -109,6 +109,7 @@ fn build_model_list_rows(
                     selected.provider_id == model.provider_id && selected.model_id == model.model_id
                 }),
                 local: false,
+                streaming: false,
                 description: (!model.description.trim().is_empty())
                     .then(|| model.description.to_string()),
                 languages: normalize_cloud_languages(model.languages),
@@ -158,6 +159,7 @@ fn build_model_list_rows(
                                     && selected.model_id == *profile_id
                             }),
                             local: false,
+                            streaming: false,
                             description,
                             languages: None,
                             size_mb: None,
@@ -208,6 +210,7 @@ fn build_model_list_rows(
                     selected.provider_id == entry.provider_id && selected.model_id == entry.id
                 }),
                 local: true,
+                streaming: entry.streaming,
                 description: (!entry.description.trim().is_empty())
                     .then(|| entry.description.clone()),
                 languages: (!languages.is_empty()).then_some(languages),
@@ -519,7 +522,7 @@ pub async fn handle_model_local_remove(model_id: String) -> anyhow::Result<()> {
     let loaded_model_id = crate::transcription::daemon_client::probe_daemon()
         .await
         .map(|info| info.model_id);
-    local_models::delete_model(&requested.model_id)?;
+    local_models::delete_model_for_provider(requested.provider_id.as_deref(), &requested.model_id)?;
     if loaded_model_id.as_deref() == Some(requested.model_id.as_str()) {
         crate::transcription::daemon_client::shutdown_daemon().await?;
     }
@@ -535,6 +538,7 @@ struct ModelListRow {
     installed: Option<bool>,
     active: bool,
     local: bool,
+    streaming: bool,
     description: Option<String>,
     languages: Option<Vec<String>>,
     size_mb: Option<u32>,
@@ -756,6 +760,7 @@ mod tests {
             sha256: None,
             category: None,
             group_id: None,
+            streaming: false,
         }
     }
 
@@ -823,6 +828,7 @@ mod tests {
             sha256: None,
             category: None,
             group_id: None,
+            streaming: false,
         };
 
         assert_eq!(parsed.provider_id, None);
@@ -837,6 +843,53 @@ mod tests {
 
         assert_eq!(parsed.provider_id.as_deref(), Some("whisper"));
         assert_eq!(parsed.model_id, "turbo");
+
+        let moonshine = parse_local_model_arg("moonshine/moonshine-streaming-tiny").unwrap();
+        assert_eq!(moonshine.provider_id.as_deref(), Some("moonshine"));
+        assert_eq!(moonshine.model_id, "moonshine-streaming-tiny");
+
+        let voxtral = parse_local_model_arg("voxtral/voxtral-mini-4b-realtime-q4").unwrap();
+        assert_eq!(voxtral.provider_id.as_deref(), Some("voxtral"));
+        assert_eq!(voxtral.model_id, "voxtral-mini-4b-realtime-q4");
+    }
+
+    #[test]
+    fn delete_model_for_provider_rejects_mismatched_provider_without_deleting_file() {
+        with_isolated_dirs(|models_dir| {
+            let entry = local_models::RegistryEntry {
+                id: "moonshine-streaming-tiny".to_string(),
+                provider_id: "moonshine".to_string(),
+                name: "Moonshine Streaming Tiny".to_string(),
+                description: String::new(),
+                languages: vec!["en".to_string()],
+                size_mb: 49,
+                url: "https://example.com/moonshine-streaming-tiny.gguf".to_string(),
+                recommended_hardware: None,
+                sha256: None,
+                category: None,
+                group_id: Some("moonshine".to_string()),
+                streaming: true,
+            };
+            let file = models_dir.join("moonshine-streaming-tiny.gguf");
+            std::fs::write(&file, b"bytes").unwrap();
+            std::fs::write(
+                models_dir.join("registry.json"),
+                serde_json::to_vec(&[entry]).unwrap(),
+            )
+            .unwrap();
+
+            let err = local_models::delete_model_for_provider(
+                Some("whisper"),
+                "moonshine-streaming-tiny",
+            )
+            .expect_err("mismatched provider must fail");
+            assert!(err.to_string().contains("moonshine"), "{err}");
+            assert!(file.exists(), "model file must not be deleted on mismatch");
+
+            local_models::delete_model_for_provider(Some("moonshine"), "moonshine-streaming-tiny")
+                .expect("matching provider deletes model");
+            assert!(!file.exists());
+        });
     }
 
     #[test]
@@ -918,6 +971,7 @@ mod tests {
                 sha256: Some("abc".to_string()),
                 category: Some("canonical".to_string()),
                 group_id: Some("nvidia".to_string()),
+                streaming: false,
             },
             local_models::RegistryEntry {
                 id: "shadowed".to_string(),
@@ -931,6 +985,7 @@ mod tests {
                 sha256: Some("def".to_string()),
                 category: None,
                 group_id: None,
+                streaming: false,
             },
         ];
         let state = local_models::LocalModelState {
@@ -948,6 +1003,7 @@ mod tests {
                     sha256: None,
                     category: Some(String::new()),
                     group_id: None,
+                    streaming: false,
                 },
                 local_models::RegistryEntry {
                     id: "shadowed".to_string(),
@@ -961,6 +1017,7 @@ mod tests {
                     sha256: None,
                     category: None,
                     group_id: None,
+                    streaming: true,
                 },
             ],
         };

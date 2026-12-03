@@ -475,8 +475,9 @@ enum Commands {
 
     /// Manage the local model daemon
     ///
-    /// The daemon keeps a local model (Whisper or Parakeet) loaded in memory so
-    /// transcriptions start instantly instead of reloading the model on every call.
+    /// The daemon keeps a local model (Whisper, Parakeet, Moonshine, or Voxtral)
+    /// loaded in memory so transcriptions start instantly instead of reloading the
+    /// model on every call.
     /// It always serves the currently active model (configured with `ostt model`).
     ///
     /// Examples:

@@ -97,6 +97,7 @@ fn assert_catalog_entry_contract(entry: &Value) {
         "installed",
         "active",
         "local",
+        "streaming",
         "description",
         "languages",
         "size_mb",
@@ -113,6 +114,10 @@ fn assert_catalog_entry_contract(entry: &Value) {
     assert!(entry["name"].is_string());
     assert!(entry["active"].is_boolean());
     let local = entry["local"].as_bool().expect("local bool");
+    let streaming = entry["streaming"].as_bool().expect("streaming bool");
+    if !local {
+        assert!(!streaming);
+    }
     assert!(entry["description"].is_string() || entry["description"].is_null());
     assert!(entry["languages"].is_array() || entry["languages"].is_null());
     if let Some(langs) = entry["languages"].as_array() {
@@ -307,7 +312,8 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
             "recommended_hardware": "8GB+ RAM",
             "sha256": "a".repeat(64),
             "category": "canonical",
-            "group_id": "test-group"
+            "group_id": "test-group",
+            "streaming": true
         }),
         serde_json::json!({
             "id": "uninstalled-model",
@@ -321,6 +327,34 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
             "sha256": "b".repeat(64),
             "category": null,
             "group_id": null
+        }),
+        serde_json::json!({
+            "id": "moonshine-streaming-tiny",
+            "provider_id": "moonshine",
+            "name": "Moonshine Streaming Tiny",
+            "description": "Compact streaming English model",
+            "languages": ["en"],
+            "size_mb": 49,
+            "url": "https://example.com/moonshine-streaming-tiny.gguf",
+            "recommended_hardware": "Any supported machine",
+            "sha256": "c".repeat(64),
+            "category": "canonical",
+            "group_id": "moonshine",
+            "streaming": true
+        }),
+        serde_json::json!({
+            "id": "voxtral-mini-4b-realtime-q4",
+            "provider_id": "voxtral",
+            "name": "Voxtral Mini 4B Realtime Q4_K_M",
+            "description": "Multilingual realtime streaming model",
+            "languages": ["en", "fr", "de"],
+            "size_mb": 2700,
+            "url": "https://example.com/voxtral-mini-4b-realtime-q4.gguf",
+            "recommended_hardware": "GPU or Apple Silicon",
+            "sha256": "d".repeat(64),
+            "category": "canonical",
+            "group_id": "voxtral",
+            "streaming": true
         }),
     ]);
 
@@ -347,6 +381,7 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
         .expect("installed local model");
     assert_catalog_entry_contract(installed);
     assert_eq!(installed["local"], true);
+    assert_eq!(installed["streaming"], true);
     assert_eq!(installed["installed"], true);
     assert_eq!(installed["size_mb"], 512);
     assert_eq!(installed["languages"], serde_json::json!(["sv", "en"]));
@@ -361,6 +396,7 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
         .expect("uninstalled local model");
     assert_catalog_entry_contract(uninstalled);
     assert_eq!(uninstalled["local"], true);
+    assert_eq!(uninstalled["streaming"], false);
     assert_eq!(uninstalled["installed"], false);
     assert_eq!(uninstalled["size_mb"], 740);
     assert_eq!(uninstalled["languages"], serde_json::json!(["multi"]));
@@ -384,6 +420,12 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
     assert!(all_entries.iter().any(|e| e["provider"] == "command"));
     assert!(all_entries.iter().any(|e| e["provider"] == "http"));
     assert!(all_entries.iter().any(|e| e["provider"] == "parakeet"));
+    assert!(all_entries
+        .iter()
+        .any(|e| e["provider"] == "moonshine" && e["streaming"] == true));
+    assert!(all_entries
+        .iter()
+        .any(|e| e["provider"] == "voxtral" && e["streaming"] == true));
     for entry in &all_entries {
         assert_catalog_entry_contract(entry);
     }

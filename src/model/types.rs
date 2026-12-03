@@ -1,9 +1,65 @@
 use crate::transcription::local_models::{DownloadHandle, LocalModelState, RegistryEntry};
-use crate::ui::components::list::clamp_selection;
 use crate::ui::session;
 use ratcn::runtime::{CellOffset, FocusState, ModalState};
 use ratcn::{InputState, Toast, ToasterState};
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ModelTab {
+    Local,
+    LocalStreaming,
+    Cloud,
+}
+
+impl ModelTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Local, Self::LocalStreaming, Self::Cloud];
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Local => 0,
+            Self::LocalStreaming => 1,
+            Self::Cloud => 2,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::LocalStreaming => "Local Streaming",
+            Self::Cloud => "Cloud",
+        }
+    }
+
+    pub(crate) fn prev(self) -> Self {
+        match self {
+            Self::Local => Self::Local,
+            Self::LocalStreaming => Self::Local,
+            Self::Cloud => Self::LocalStreaming,
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Local => Self::LocalStreaming,
+            Self::LocalStreaming => Self::Cloud,
+            Self::Cloud => Self::Cloud,
+        }
+    }
+
+    pub(crate) fn for_entry(entry: &ModelEntry) -> Self {
+        if crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
+            if entry.streaming {
+                Self::LocalStreaming
+            } else {
+                Self::Local
+            }
+        } else if entry.provider_id == "command" {
+            Self::Local
+        } else {
+            Self::Cloud
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelEntry {
@@ -21,6 +77,7 @@ pub(crate) struct ModelEntry {
     pub category: Option<String>,
     pub sha256: Option<String>,
     pub group_id: Option<String>,
+    pub streaming: bool,
 }
 
 impl ModelEntry {
@@ -37,6 +94,7 @@ impl ModelEntry {
             sha256: self.sha256.clone(),
             category: self.category.clone(),
             group_id: self.group_id.clone(),
+            streaming: self.streaming,
         }
     }
 }
@@ -64,6 +122,7 @@ pub(crate) enum Mode {
     ConfirmDownload { entry: ModelEntry },
     Downloading(DownloadState),
     ConfirmDelete { entry: ModelEntry },
+    ConfirmStartDaemon { entry: ModelEntry },
     Error { message: String },
 }
 
@@ -76,6 +135,7 @@ impl Mode {
             Mode::ConfirmDownload { .. } => Some("download"),
             Mode::Downloading(_) => Some("progress"),
             Mode::ConfirmDelete { .. } => Some("delete"),
+            Mode::ConfirmStartDaemon { .. } => Some("daemon"),
             Mode::Error { .. } => Some("error"),
         }
     }
@@ -86,8 +146,10 @@ pub(crate) struct State {
     pub modals: ModalState,
     pub dialog_offset: CellOffset,
     pub mode: Mode,
+    pub tab: ModelTab,
     pub entries: Vec<ModelEntry>,
     pub selected: Option<usize>,
+    pub tab_selections: [Option<usize>; 3],
     pub url_input: InputState,
     pub id_input: InputState,
     pub name_input: InputState,
@@ -158,21 +220,104 @@ impl DaemonStatus {
 
 impl State {
     pub(crate) fn new(entries: Vec<ModelEntry>) -> Self {
-        let mut selected = entries.iter().position(|entry| entry.is_active);
-        clamp_selection(&mut selected, entries.len());
+        let active_index = entries.iter().position(|entry| entry.is_active);
+        let tab = if let Some(index) = active_index {
+            ModelTab::for_entry(&entries[index])
+        } else {
+            ModelTab::ALL
+                .into_iter()
+                .find(|&candidate| entries.iter().any(|e| ModelTab::for_entry(e) == candidate))
+                .unwrap_or(ModelTab::Local)
+        };
+        let selected = active_index.or_else(|| {
+            entries
+                .iter()
+                .position(|entry| ModelTab::for_entry(entry) == tab)
+        });
+        let mut tab_selections = [None; 3];
+        tab_selections[tab.index()] = selected;
         Self {
-            focus: FocusState::default(),
+            focus: FocusState::intent(["models"]),
             modals: ModalState::default(),
             dialog_offset: CellOffset::default(),
             mode: Mode::Browse,
+            tab,
             entries,
             selected,
+            tab_selections,
             url_input: InputState::default(),
             id_input: InputState::default(),
             name_input: InputState::default(),
             toasts: ToasterState::default(),
             daemon: DaemonStatus::Off,
         }
+    }
+
+    pub(crate) fn tab_entry_indices(&self, tab: ModelTab) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| ModelTab::for_entry(entry) == tab)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(crate) fn apply_focus(&mut self, focus: FocusState) {
+        if matches!(self.mode, Mode::Browse)
+            && !self.tab_entry_indices(self.tab).is_empty()
+            && !focus.contains_path(["models"])
+        {
+            self.focus = FocusState::intent(["models"]);
+        } else {
+            self.focus = focus;
+        }
+    }
+
+    pub(crate) fn switch_tab(&mut self, tab: ModelTab) {
+        if self.tab != tab {
+            self.tab_selections[self.tab.index()] = self.selected;
+            self.tab = tab;
+            self.selected = self.resolve_tab_selection(tab, self.tab_selections[tab.index()]);
+            self.tab_selections[tab.index()] = self.selected;
+        }
+        if matches!(self.mode, Mode::Browse) && !self.tab_entry_indices(self.tab).is_empty() {
+            self.focus = FocusState::intent(["models"]);
+        }
+    }
+
+    pub(crate) fn select_model_by_id(&mut self, provider_id: &str, model_id: &str) {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.provider_id == provider_id && entry.id == model_id)
+        else {
+            return;
+        };
+        let target_tab = ModelTab::for_entry(&self.entries[index]);
+        self.tab_selections[self.tab.index()] = self.selected;
+        self.tab = target_tab;
+        self.selected = Some(index);
+        self.tab_selections[target_tab.index()] = Some(index);
+        if matches!(self.mode, Mode::Browse) {
+            self.focus = FocusState::intent(["models"]);
+        }
+    }
+
+    fn resolve_tab_selection(&self, tab: ModelTab, preferred: Option<usize>) -> Option<usize> {
+        let indices = self.tab_entry_indices(tab);
+        if indices.is_empty() {
+            return None;
+        }
+        if let Some(index) = preferred {
+            if indices.contains(&index) {
+                return Some(index);
+            }
+        }
+        indices
+            .iter()
+            .copied()
+            .find(|&index| self.entries[index].is_active)
+            .or_else(|| indices.first().copied())
     }
 
     pub(crate) fn set_mode(&mut self, mode: Mode) {
@@ -257,6 +402,12 @@ impl State {
         local_state: &LocalModelState,
         registry: &[RegistryEntry],
     ) -> anyhow::Result<()> {
+        self.tab_selections[self.tab.index()] = self.selected;
+        let remembered_keys: [Option<(String, String)>; 3] = std::array::from_fn(|slot| {
+            self.tab_selections[slot]
+                .and_then(|index| self.entries.get(index))
+                .map(|entry| (entry.provider_id.clone(), entry.id.clone()))
+        });
         let selected_model = crate::config::get_selected_model_entry()?;
         let config = crate::config::OsttConfig::load()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -268,7 +419,17 @@ impl State {
             registry,
             selected_model.as_ref(),
         );
-        clamp_selection(&mut self.selected, self.entries.len());
+        for tab in ModelTab::ALL {
+            let preferred = remembered_keys[tab.index()]
+                .as_ref()
+                .and_then(|(provider_id, id)| {
+                    self.entries
+                        .iter()
+                        .position(|entry| entry.provider_id == *provider_id && entry.id == *id)
+                });
+            self.tab_selections[tab.index()] = self.resolve_tab_selection(tab, preferred);
+        }
+        self.selected = self.tab_selections[self.tab.index()];
         Ok(())
     }
 }

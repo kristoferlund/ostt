@@ -67,9 +67,17 @@ fn init() {
     });
 }
 
-/// Identifies the local provider for a downloaded model file from its
-/// architecture. Loading the model also verifies the file is usable.
-pub(crate) fn provider_for_model_file(path: &Path) -> anyhow::Result<&'static str> {
+/// Metadata discovered by loading a local model file on CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalModelInspection {
+    pub(crate) provider_id: &'static str,
+    pub(crate) streaming: bool,
+}
+
+/// Identifies the local provider and streaming capability for a downloaded
+/// model file from its architecture. Loading the model also verifies the file
+/// is usable.
+pub(crate) fn inspect_model_file(path: &Path) -> anyhow::Result<LocalModelInspection> {
     init();
     // CPU only: detection must not compete with a running daemon for GPU memory.
     let options = ModelOptions {
@@ -78,15 +86,30 @@ pub(crate) fn provider_for_model_file(path: &Path) -> anyhow::Result<&'static st
     };
     let model =
         Model::load_with(path, &options).map_err(|err| ModelError::LoadFailed(err.to_string()))?;
-    provider_for_arch(&model.arch())
+    let provider_id = provider_for_arch(&model.arch())?;
+    let streaming = supports_streaming(&model)?;
+    Ok(LocalModelInspection {
+        provider_id,
+        streaming,
+    })
+}
+
+/// Whether the loaded model can run `ostt transcribe - --stream`.
+fn supports_streaming(model: &Model) -> anyhow::Result<bool> {
+    let caps = model
+        .capabilities()
+        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
+    Ok(caps.supports_streaming)
 }
 
 fn provider_for_arch(arch: &str) -> anyhow::Result<&'static str> {
     match arch {
         "whisper" => Ok("whisper"),
         "parakeet" => Ok("parakeet"),
+        "moonshine" | "moonshine_streaming" => Ok("moonshine"),
+        "voxtral" | "voxtral_realtime" => Ok("voxtral"),
         other => anyhow::bail!(
-            "Unsupported local model type '{other}'. Supported types: Whisper and Parakeet."
+            "Unsupported local model type '{other}'. Supported types: Whisper, Parakeet, Moonshine, and Voxtral."
         ),
     }
 }
@@ -256,10 +279,7 @@ fn run_stream(
             "Model '{model_display}' does not support streaming transcription."
         )))
     };
-    let capabilities = model
-        .capabilities()
-        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
-    if !capabilities.supports_streaming {
+    if !supports_streaming(model)? {
         return Err(not_supported());
     }
 
@@ -422,9 +442,24 @@ mod tests {
     fn custom_models_are_filed_under_the_provider_matching_their_architecture() {
         assert_eq!(provider_for_arch("whisper").unwrap(), "whisper");
         assert_eq!(provider_for_arch("parakeet").unwrap(), "parakeet");
+        assert_eq!(provider_for_arch("moonshine").unwrap(), "moonshine");
+        assert_eq!(
+            provider_for_arch("moonshine_streaming").unwrap(),
+            "moonshine"
+        );
+        assert_eq!(provider_for_arch("voxtral").unwrap(), "voxtral");
+        assert_eq!(provider_for_arch("voxtral_realtime").unwrap(), "voxtral");
         // Other families load in the engine but have no provider, params or
         // UI support yet, so they must be refused rather than filed as Whisper.
-        assert!(provider_for_arch("moonshine").is_err());
+        assert!(provider_for_arch("unknown-arch").is_err());
+    }
+
+    #[test]
+    fn inspect_model_file_rejects_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("bad.gguf");
+        std::fs::write(&corrupt, b"not a real gguf model").unwrap();
+        assert!(inspect_model_file(&corrupt).is_err());
     }
 
     #[test]

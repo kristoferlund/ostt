@@ -45,6 +45,8 @@ pub struct RegistryEntry {
     pub category: Option<String>,
     #[serde(default)]
     pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
 }
 
 fn default_local_provider_id() -> String {
@@ -171,6 +173,10 @@ impl DownloadHandle {
 
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
     }
 
     /// Resolves once [`cancel`](Self::cancel) has been called.
@@ -640,6 +646,7 @@ async fn resolve_direct_model_file_url(url: Url) -> anyhow::Result<RegistryEntry
         sha256: None,
         category: Some("custom".to_string()),
         group_id: Some("Custom".to_string()),
+        streaming: false,
     };
     validate_custom_model_id(&entry)?;
     Ok(entry)
@@ -704,7 +711,11 @@ async fn resolve_hugging_face_model_page_url_from_api(
         .iter()
         .filter(|file| is_compatible_model_filename(&file.rfilename))
         .min_by_key(|file| compatible_model_rank(&file.rfilename))
-        .ok_or_else(|| anyhow::anyhow!("Hugging Face model page does not expose a whisper.cpp-compatible .gguf or ggml .bin file"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Hugging Face model page does not expose a supported .gguf or ggml .bin model file"
+            )
+        })?;
     let id = safe_id_from_filename(&format!("{}-{}", repo.replace('/', "-"), file.rfilename))?;
     let languages = info
         .tags
@@ -732,6 +743,7 @@ async fn resolve_hugging_face_model_page_url_from_api(
         sha256: None,
         category: Some("custom".to_string()),
         group_id: Some("Custom".to_string()),
+        streaming: false,
     };
     validate_custom_model_id(&entry)?;
     Ok(entry)
@@ -748,7 +760,7 @@ fn validate_custom_model_id(entry: &RegistryEntry) -> anyhow::Result<()> {
 fn validate_model_provider(entry: &RegistryEntry) -> anyhow::Result<()> {
     if !crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
         anyhow::bail!(
-            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet.",
+            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet, moonshine, voxtral.",
             entry.id,
             entry.provider_id
         );
@@ -926,16 +938,59 @@ pub fn deactivate_model() -> anyhow::Result<()> {
 }
 
 pub fn delete_model(model_id: &str) -> anyhow::Result<()> {
-    let provider_id = find_model_entry(model_id)
-        .ok()
-        .map(|entry| entry.provider_id);
-    let file_path = resolve_installed_model_path(model_id)?;
+    delete_model_for_provider(None, model_id)
+}
+
+pub fn delete_model_for_provider(
+    expected_provider_id: Option<&str>,
+    model_id: &str,
+) -> anyhow::Result<()> {
+    let entry = match expected_provider_id {
+        Some(expected) => match find_model_entry_for_provider(expected, model_id) {
+            Ok(entry) => Some(entry),
+            Err(_) => {
+                if let Ok(other) = find_model_entry(model_id) {
+                    anyhow::bail!(
+                        "Local model '{model_id}' belongs to provider '{}', not '{expected}'. Use '{}/{model_id}'.",
+                        other.provider_id,
+                        other.provider_id
+                    );
+                }
+                None
+            }
+        },
+        None => find_model_entry(model_id).ok(),
+    };
+    let provider_id = entry
+        .as_ref()
+        .map(|entry| entry.provider_id.clone())
+        .or_else(|| expected_provider_id.map(str::to_string));
+
+    let file_path = match &entry {
+        Some(entry) => {
+            let path = model_destination(entry);
+            if path.exists() {
+                path
+            } else {
+                return Err(ModelError::NotDownloaded(model_id.to_string()).into());
+            }
+        }
+        None => resolve_installed_model_path(model_id)?,
+    };
 
     fs::remove_file(&file_path)?;
 
     let mut state = load_state();
     let custom_count = state.custom_models.len();
-    state.custom_models.retain(|entry| entry.id != model_id);
+    state.custom_models.retain(|custom| {
+        if custom.id != model_id {
+            return true;
+        }
+        match provider_id.as_deref() {
+            Some(target) => custom.provider_id != target,
+            None => false,
+        }
+    });
     if state.custom_models.len() != custom_count {
         save_state(&state)?;
     }
@@ -1051,6 +1106,7 @@ mod tests {
             sha256: None,
             category: None,
             group_id: None,
+            streaming: false,
         }
     }
 

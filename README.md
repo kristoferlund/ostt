@@ -22,7 +22,7 @@
 
 ---
 
-OSTT is a terminal-native speech-to-text tool. Record from a hotkey, transcribe with local Parakeet and Whisper models or your chosen cloud provider, then send the result to your clipboard, a file, stdout, an AI prompt, or any shell command. Local transcription runs offline and supports GPU acceleration through Metal on macOS and CUDA or Vulkan on Linux.
+OSTT is a terminal-native speech-to-text tool. Record from a hotkey, transcribe with local Parakeet, Whisper, Moonshine, and Voxtral models or your chosen cloud provider, then send the result to your clipboard, a file, stdout, an AI prompt, or any shell command. Local transcription runs offline and supports GPU acceleration through Metal on macOS and CUDA or Vulkan on Linux.
 
 OSTT is built for people who treat the terminal as a normal place for voice input to land. It does not assume one vendor, one subscription, or one app-specific workflow: use offline local models, bring your own API key for OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs, or Mistral, and retry the same recording with another model when needed. Voice becomes text that can move through the same tools as everything else.
 
@@ -36,9 +36,9 @@ OSTT is built for people who treat the terminal as a normal place for voice inpu
 ## Features
 
 - **Linux-first voice input** - Global hotkey setup for Omarchy/Hyprland, GNOME, KDE, and other Linux desktops, with macOS support too.
-- **Provider choice** - Bring your own API key and switch between OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs, Mistral, and local Parakeet and Whisper models.
+- **Provider choice** - Bring your own API key and switch between OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs, Mistral, and local Parakeet, Whisper, Moonshine, and Voxtral models.
 - **Model-scoped params** - Tune supported provider/model request params persistently or per run with `--param key=value`.
-- **Local transcription models** - Download curated Parakeet and Whisper models, including [Klang Pianissimo for Swedish and Danish](https://ostt.ai/guide/pianissimo), or add custom Hugging Face/direct model files for offline transcription.
+- **Local transcription models** - Download curated Parakeet, Whisper, Moonshine, and Voxtral models (including streaming models and [Klang Pianissimo for Swedish and Danish](https://ostt.ai/guide/pianissimo)), or add custom Hugging Face/direct model files for offline transcription.
 - **Terminal-native workflow** - Use stdout, clipboard, files, aliases, shell completions, logs, and pipes.
 - **Scriptable post-processing** - Transform transcripts with AI prompts or bash commands using `ostt -p` and `ostt process`.
 - **Retry without re-recording** - Save recordings locally, then re-transcribe them with a different provider or model.
@@ -117,7 +117,7 @@ Other programs can rely on:
 - **JSON lists** with `--format json`, an empty list when there is nothing to list:
   - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), `prompt_in_args`, and `error` when the action's agent is unknown or not valid.
   - `ostt agent list`: `id`, `name`, `installed`, `path`, `images`, `prompt_in_args`, `builtin`; an agent defined but not valid has `id`, `name` and `error`.
-  - `ostt model list`: `provider`, `model`, `name`, `installed`, `active`, `local`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id`, `recommended_hardware` (`installed`, `size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
+  - `ostt model list`: `provider`, `model`, `name`, `installed`, `active`, `local`, `streaming`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id`, `recommended_hardware` (`installed`, `size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
   - `ostt model current`: `model`, `provider`, `model_id`, `local`; exits non-zero when no model is selected.
 - **JSONL model download progress** with `ostt model local download <id> --format jsonl`: prints one JSON object per line on stdout (`{"event": "progress", "bytes", "total"}` throttled to at most ~10/s with `total: null` if `Content-Length` is unknown, `{"event": "verifying"}` when verifying a checksum, and `{"event": "done", "model", "path"}`) instead of the stderr progress line. Errors follow the JSON error format on stderr.
 - **JSON transcription results** with `--format json` on `ostt transcribe`, `ostt retry` and `ostt record`: prints one JSON object on stdout with `text` (delivered text), `raw_text` (after replace rules, before processing), `model`, `provider`, `model_id`, `history_id` (`null` if history could not be saved), `process` (`null` when no action ran — including empty transcripts or a cancelled action — or `{action, status, error}` where `status` is `"ok"` or `"failed"`), and `timing` (`{transcription_ms, process_ms}`). Combining `--format json` with `-c`, `--paste` or `-o` still delivers the text there and prints the JSON on stdout. When processing fails, `text` equals `raw_text`, `process.status` is `"failed"`, and ostt exits 3. Combining `--format json` with `-p` without an action exits 2. `record --format json` prints the JSON after the TUI closes, exits 0 with empty stdout when the recording or its transcription is cancelled, or the recording is too short to save, and closes without waiting for a keypress on errors (exiting 1 on setup, audio or transcription failure, or 3 on processing failure).
@@ -164,7 +164,7 @@ OSTT is bring-your-own-API-key and supports OpenAI, Deepgram, DeepInfra, Groq, A
 
 Run `ostt auth` to select your provider/model and save credentials securely.
 
-Run `ostt model` to switch between local models and authenticated cloud models. The local model screen can download curated models, activate downloaded models, delete local model files, and add custom models from Hugging Face model pages or direct `.gguf` / `ggml-*.bin` URLs. See [Local Models](https://ostt.ai/guide/local-models) for the Parakeet and Whisper models.
+Run `ostt model` to switch between **Local**, **Local Streaming**, and **Cloud** models. The model screen can download curated models, activate downloaded models, start or stop the local daemon (offering to start it when you activate a streaming model), delete local model files, and add custom models from Hugging Face model pages or direct `.gguf` / `ggml-*.bin` URLs (Whisper, Parakeet, Moonshine, and Voxtral). See [Local Models](https://ostt.ai/guide/local-models) for details.
 
 Per-provider and per-model params are configured under `[provider.params]` and `[provider."model".params]`, or passed per run with `--param key=value`. See [Providers and Models](https://ostt.ai/reference/providers) and [Configuration](https://ostt.ai/guide/configuration) for supported params.
 

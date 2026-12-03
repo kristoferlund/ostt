@@ -16,7 +16,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
         Mode::Browse | Mode::Info { .. } => return None,
         Mode::CustomUrl => form_dialog(
             "Download Custom Local Model 1/3",
-            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper (.gguf, ggml-*.bin) and Parakeet (.gguf).",
+            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, and Voxtral (.gguf, ggml-*.bin).",
             vec![(
                 "",
                 Input::new()
@@ -70,6 +70,15 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
             "Delete",
             || Msg::Accept,
         ),
+        Mode::ConfirmStartDaemon { entry } => message_dialog(
+            "Start Daemon",
+            format!(
+                "Activated \"{}\".\n\nStreaming works best with the daemon running\nso the model stays loaded for instant startup.\n\nStart daemon now?",
+                entry.name
+            ),
+            "Start daemon",
+            || Msg::Accept,
+        ),
         Mode::Error { message } => message_dialog("Error", message.clone(), "Close", || Msg::Accept),
     };
     Some(
@@ -92,11 +101,12 @@ fn progress(download: &DownloadState) -> Dialog<State, Msg> {
     } else {
         "ETA: unknown".to_string()
     };
-    let model = format!(
-        "Model: {}\nStatus: {}",
-        full_model_id(&download.provider_id, &download.model_id),
-        download.status
-    );
+    let model_label = if download.is_custom {
+        download.model_id.clone()
+    } else {
+        full_model_id(&download.provider_id, &download.model_id)
+    };
+    let model = format!("Model: {model_label}\nStatus: {}", download.status);
     let total = if download.total_bytes == 0 {
         "unknown".to_string()
     } else {

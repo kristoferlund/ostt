@@ -3,21 +3,25 @@ mod info;
 mod list;
 mod types;
 
+use ratatui::layout::{Constraint, Layout};
 use ratcn::runtime::{CellOffset, DeclareCtx, Event, FocusState, KeyCode, Ratcn};
-use ratcn::{terminal::Session, InputState, Toast};
+use ratcn::{terminal::Session, InputState, Tab, Tabs, TabsActivation, Toast};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::config::{self, SelectedModel};
 use crate::transcription::local_models::{
-    delete_model, fetch_registry, is_safe_model_id, load_state, mark_downloaded_registry_model,
-    model_destination, register_downloaded_custom_model, resolve_custom_model,
-    validate_custom_model_registration, DownloadHandle, LocalModelState, RegistryEntry,
+    delete_model_for_provider, fetch_registry, is_safe_model_id, load_state,
+    mark_downloaded_registry_model, model_destination, register_downloaded_custom_model,
+    resolve_custom_model, validate_custom_model_registration, DownloadHandle, LocalModelState,
+    RegistryEntry,
 };
 use crate::transcription::{self, TranscriptionProvider};
 use crate::ui::session::{self, Chrome, Routed};
 
-use types::{DaemonStatus, DaemonToggle, DownloadState, Mode, ModelEntry, RunningDownload, State};
+use types::{
+    DaemonStatus, DaemonToggle, DownloadState, Mode, ModelEntry, ModelTab, RunningDownload, State,
+};
 
 enum Msg {
     Focus(FocusState),
@@ -25,6 +29,10 @@ enum Msg {
     Url(InputState),
     Id(InputState),
     Name(InputState),
+    SwitchTab(ModelTab),
+    PrevTab,
+    NextTab,
+    FocusList,
     Select(usize),
     Activate(usize),
     Accept,
@@ -169,14 +177,32 @@ impl ModelsView {
     async fn update(&mut self, msg: Msg) -> anyhow::Result<()> {
         let state = &mut self.state;
         match msg {
-            Msg::Focus(focus) => state.focus = focus,
+            Msg::Focus(focus) => state.apply_focus(focus),
             Msg::DialogMoved(offset) => state.dialog_offset = offset,
             Msg::Url(input) => state.url_input = input,
             Msg::Id(input) => state.id_input = input,
             Msg::Name(input) => state.name_input = input,
-            Msg::Select(index) => state.selected = Some(index),
+            Msg::SwitchTab(tab) => state.switch_tab(tab),
+            Msg::PrevTab => {
+                let prev = state.tab.prev();
+                state.switch_tab(prev);
+            }
+            Msg::NextTab => {
+                let next = state.tab.next();
+                state.switch_tab(next);
+            }
+            Msg::FocusList => {
+                if !state.tab_entry_indices(state.tab).is_empty() {
+                    state.focus = FocusState::intent(["models"]);
+                }
+            }
+            Msg::Select(index) => {
+                state.selected = Some(index);
+                state.tab_selections[state.tab.index()] = Some(index);
+            }
             Msg::Activate(index) => {
                 state.selected = Some(index);
+                state.tab_selections[state.tab.index()] = Some(index);
                 self.activate_selected().await?;
             }
             Msg::Info => state.show_info(),
@@ -193,6 +219,10 @@ impl ModelsView {
                     self.start_download(entry.registry_entry(), false);
                 }
                 Mode::ConfirmDelete { entry } => self.delete(&entry)?,
+                Mode::ConfirmStartDaemon { entry } => {
+                    self.state.set_mode(Mode::Browse);
+                    self.start_daemon(entry.id);
+                }
                 Mode::Downloading(_) => self.cancel_download(),
                 Mode::Error { .. } => state.set_mode(Mode::Browse),
                 // The loop draws before routing, so the dialogs on screen match the mode.
@@ -231,7 +261,11 @@ impl ModelsView {
                 self.state
                     .toast(Toast::success(format!("Activated {}", entry.name)));
                 self.state.refresh(&load_state(), &self.registry)?;
-                self.follow_selection_with_daemon();
+                if should_prompt_start_daemon(&entry, &self.state.daemon) {
+                    self.state.set_mode(Mode::ConfirmStartDaemon { entry });
+                } else {
+                    self.follow_selection_with_daemon();
+                }
             }
             Err(error) => {
                 tracing::error!("Failed to activate local model '{}': {}", entry.id, error);
@@ -302,11 +336,28 @@ impl ModelsView {
         }
 
         let running = self.download.take().expect("running download");
+        let downloaded_custom = running
+            .state
+            .lock()
+            .ok()
+            .filter(|state| state.is_custom)
+            .map(|state| (state.provider_id.clone(), state.model_id.clone()));
         self.state.set_mode(Mode::Browse);
         match running.task.await? {
             Ok(()) => {
                 tracing::info!("Local model download completed");
-                self.state.refresh(&load_state(), &self.registry)?;
+                let local_state = load_state();
+                self.state.refresh(&local_state, &self.registry)?;
+                if let Some((_, model_id)) = downloaded_custom {
+                    if let Some(custom) = local_state
+                        .custom_models
+                        .iter()
+                        .find(|entry| entry.id == model_id)
+                    {
+                        self.state
+                            .select_model_by_id(&custom.provider_id, &custom.id);
+                    }
+                }
                 self.state.toast(Toast::success("Download complete"));
             }
             Err(error) if error.to_string() == "model download cancelled" => {
@@ -406,18 +457,43 @@ impl ModelsView {
 fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: ratatui::layout::Rect, state: &State) {
     match &state.mode {
         Mode::Info { entry } => ctx.paint_widget(info::paragraph(entry), body),
-        _ => list::declare(ctx, body),
+        _ => {
+            let [tabs_area, _spacer, list_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(body);
+            let tabs = Tabs::new(
+                ModelTab::ALL
+                    .into_iter()
+                    .map(|tab| Tab::new(tab, tab.label())),
+            )
+            .activation(TabsActivation::Automatic)
+            .selection(|s: &State| Some(s.tab), Msg::SwitchTab);
+            ctx.component("tabs", tabs, tabs_area);
+            list::declare(ctx, list_area);
+        }
     }
     if let (Some(id), Some(dialog)) = (state.mode.modal_id(), dialogs::dialog(state)) {
         ctx.modal(id, dialog, ctx.area());
     }
 }
 
-/// The ID becomes a file path, so it must be safe and unused.
+fn should_prompt_start_daemon(entry: &ModelEntry, daemon: &DaemonStatus) -> bool {
+    entry.streaming
+        && crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id)
+        && matches!(daemon, DaemonStatus::Off)
+}
+
+/// The ID becomes a file path, so it must be safe and unused among local models.
 fn custom_model_error(entries: &[ModelEntry], id: &str, name: &str) -> Option<String> {
     if !is_safe_model_id(id) {
         Some("Model ID must use lowercase letters, numbers, '.', '_' or '-'".to_string())
-    } else if entries.iter().any(|entry| entry.id == id) {
+    } else if entries.iter().any(|entry| {
+        crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id)
+            && entry.id == id
+    }) {
         Some(format!("Model ID '{id}' already exists"))
     } else if name.is_empty() {
         Some("Model name is required".to_string())
@@ -437,12 +513,14 @@ fn footer(state: &State) -> String {
 fn footer_keys(mode: &Mode) -> &'static str {
     match mode {
         Mode::Browse => {
-            "↑↓ nav, ↵ activate/download, s daemon, x/del delete, i info, c custom, esc/q back"
+            "↑↓ nav, ←→ tabs, ↵ activate/download, s daemon, x/del delete, i info, c custom, esc/q back"
         }
         Mode::Info { .. } => "esc/q back",
         Mode::CustomUrl => "↵ next, esc cancel",
         Mode::CustomDetails { .. } => "↵ download, tab switch, esc cancel",
-        Mode::ConfirmDownload { .. } | Mode::ConfirmDelete { .. } => "y/↵ confirm, n/esc cancel",
+        Mode::ConfirmDownload { .. }
+        | Mode::ConfirmDelete { .. }
+        | Mode::ConfirmStartDaemon { .. } => "y/↵ confirm, n/esc cancel",
         Mode::Downloading(_) => "esc cancel",
         Mode::Error { .. } => "↵/esc close",
     }
@@ -454,12 +532,18 @@ fn dialog_shortcut(mode: &Mode, event: &Event) -> Option<Msg> {
         return None;
     };
     match (mode, key.code) {
-        (Mode::ConfirmDownload { .. } | Mode::ConfirmDelete { .. }, KeyCode::Char('y' | 'Y')) => {
-            Some(Msg::Accept)
-        }
-        (Mode::ConfirmDownload { .. } | Mode::ConfirmDelete { .. }, KeyCode::Char('n' | 'N')) => {
-            Some(Msg::Dismiss)
-        }
+        (
+            Mode::ConfirmDownload { .. }
+            | Mode::ConfirmDelete { .. }
+            | Mode::ConfirmStartDaemon { .. },
+            KeyCode::Char('y' | 'Y'),
+        ) => Some(Msg::Accept),
+        (
+            Mode::ConfirmDownload { .. }
+            | Mode::ConfirmDelete { .. }
+            | Mode::ConfirmStartDaemon { .. },
+            KeyCode::Char('n' | 'N'),
+        ) => Some(Msg::Dismiss),
         _ => None,
     }
 }
@@ -470,6 +554,9 @@ fn shortcut(mode: &Mode, event: &Event) -> Option<Msg> {
         return None;
     };
     match (mode, key.code) {
+        (Mode::Browse, KeyCode::Left | KeyCode::Char('h')) => Some(Msg::PrevTab),
+        (Mode::Browse, KeyCode::Right | KeyCode::Char('l')) => Some(Msg::NextTab),
+        (Mode::Browse, KeyCode::Down | KeyCode::Up) => Some(Msg::FocusList),
         (Mode::Browse, KeyCode::Char('i')) => Some(Msg::Info),
         (Mode::Browse, KeyCode::Char('c')) => Some(Msg::Custom),
         (Mode::Browse, KeyCode::Char('s')) => Some(Msg::ToggleDaemon),
@@ -497,6 +584,18 @@ fn build_model_entries(
     registry: &[RegistryEntry],
     selected_model: Option<&SelectedModel>,
 ) -> Vec<ModelEntry> {
+    let custom_local_keys: std::collections::HashSet<(&str, &str)> = local_state
+        .custom_models
+        .iter()
+        .map(|entry| (entry.provider_id.as_str(), entry.id.as_str()))
+        .collect();
+    let filtered_registry: Vec<RegistryEntry> = registry
+        .iter()
+        .filter(|entry| {
+            !custom_local_keys.contains(&(entry.provider_id.as_str(), entry.id.as_str()))
+        })
+        .cloned()
+        .collect();
     let mut entries = Vec::new();
     entries.extend(build_custom_model_entries(
         config,
@@ -507,7 +606,10 @@ fn build_model_entries(
         authorized_provider_ids,
         selected_model,
     ));
-    entries.extend(build_local_model_entries(registry, selected_model));
+    entries.extend(build_local_model_entries(
+        &filtered_registry,
+        selected_model,
+    ));
     entries
 }
 
@@ -567,6 +669,7 @@ fn build_custom_model_entries(
                 category: None,
                 sha256: None,
                 group_id: Some("Custom models".to_string()),
+                streaming: false,
             });
         }
     }
@@ -613,6 +716,7 @@ fn build_cloud_model_entries(
             category: None,
             sha256: None,
             group_id: Some(provider_name.to_string()),
+            streaming: false,
         })
         .collect()
 }
@@ -645,9 +749,9 @@ fn local_model_entry_from_registry_entry(
         size_mb: entry.size_mb,
         is_downloaded,
         is_active,
-        is_available_in_registry: registry
-            .iter()
-            .any(|registry_entry| registry_entry.id == entry.id),
+        is_available_in_registry: registry.iter().any(|registry_entry| {
+            registry_entry.provider_id == entry.provider_id && registry_entry.id == entry.id
+        }),
         languages: entry.languages.clone(),
         url: entry.url.clone(),
         recommended_hardware: entry.recommended_hardware.clone(),
@@ -657,6 +761,7 @@ fn local_model_entry_from_registry_entry(
             .group_id
             .clone()
             .or_else(|| Some("Local models".to_string())),
+        streaming: entry.streaming,
     }
 }
 
@@ -699,7 +804,7 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
                     }
                 },
             )),
-            Some(task_handle),
+            Some(task_handle.clone()),
         )
         .await
         {
@@ -712,28 +817,38 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
             return Err(error);
         }
         if is_custom {
+            if task_handle.is_cancelled() {
+                let _ = std::fs::remove_file(&destination);
+                anyhow::bail!("model download cancelled");
+            }
             if let Ok(mut state) = status_state.lock() {
                 state.status = "Verifying".to_string();
             }
-            // Custom URLs do not say which engine family they hold.
+            // Custom URLs do not say which engine family they hold or whether they stream.
             let path = destination.clone();
-            let provider = tokio::task::spawn_blocking(move || {
-                crate::transcription::engine::provider_for_model_file(&path)
+            let inspection = tokio::task::spawn_blocking(move || {
+                crate::transcription::engine::inspect_model_file(&path)
             })
             .await?;
-            let provider = match provider {
-                Ok(provider) => provider,
+            if task_handle.is_cancelled() {
+                let _ = std::fs::remove_file(&destination);
+                anyhow::bail!("model download cancelled");
+            }
+            let inspection = match inspection {
+                Ok(inspection) => inspection,
                 Err(error) => {
                     let _ = std::fs::remove_file(&destination);
                     return Err(error);
                 }
             };
             let mut task_entry = task_entry;
-            task_entry.provider_id = provider.to_string();
+            task_entry.provider_id = inspection.provider_id.to_string();
+            task_entry.streaming = inspection.streaming;
             tracing::info!(
-                "Registered downloaded custom model '{}/{}'",
+                "Registered downloaded custom model '{}/{}' (streaming: {})",
                 task_entry.provider_id,
-                task_entry.id
+                task_entry.id,
+                task_entry.streaming
             );
             register_downloaded_custom_model(task_entry)?;
         } else {
@@ -757,18 +872,29 @@ fn sync_download_progress(state: &mut State, running: &RunningDownload) {
 }
 
 fn delete_entry(entry: &ModelEntry) -> anyhow::Result<()> {
-    if delete_model(&entry.id).is_ok() {
-        return Ok(());
+    match delete_model_for_provider(Some(&entry.provider_id), &entry.id) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err
+                .downcast_ref::<crate::transcription::local_models::ModelError>()
+                .is_some_and(|model_err| {
+                    matches!(
+                        model_err,
+                        crate::transcription::local_models::ModelError::NotFound(_)
+                    )
+                }) =>
+        {
+            let path = model_destination(&entry.registry_entry());
+            std::fs::remove_file(&path)?;
+            if config::get_selected_model_entry()?.is_some_and(|selected| {
+                selected.provider_id == entry.provider_id && selected.model_id == entry.id
+            }) {
+                config::clear_selected_model()?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
-
-    let path = model_destination(&entry.registry_entry());
-    std::fs::remove_file(&path)?;
-    if config::get_selected_model_entry()?.is_some_and(|selected| {
-        selected.provider_id == entry.provider_id && selected.model_id == entry.id
-    }) {
-        config::clear_selected_model()?;
-    }
-    Ok(())
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -839,6 +965,7 @@ mod tests {
             sha256: None,
             category: None,
             group_id: None,
+            streaming: false,
         }
     }
 
@@ -860,6 +987,7 @@ mod tests {
                 category: None,
                 sha256: None,
                 group_id: Some("OpenAI".to_string()),
+                streaming: false,
             },
             ModelEntry {
                 id: "base".to_string(),
@@ -876,15 +1004,85 @@ mod tests {
                 category: None,
                 sha256: None,
                 group_id: Some("Local models".to_string()),
+                streaming: false,
             },
         ];
 
         let tui = State::new(entries);
 
+        assert_eq!(tui.tab, ModelTab::Local);
         assert_eq!(
             tui.selected_entry().map(|entry| entry.id.as_str()),
             Some("base")
         );
+    }
+
+    #[test]
+    fn model_picker_opens_on_streaming_tab_and_switches_tabs_preserving_selection() {
+        let mut local_a = entry("whisper-base");
+        local_a.group_id = Some("ggerganov".to_string());
+        let mut local_b = entry("whisper-small");
+        local_b.group_id = Some("ggerganov".to_string());
+        let mut streaming = entry("nemotron-3.5-asr-streaming-0.6b");
+        streaming.provider_id = "parakeet".to_string();
+        streaming.streaming = true;
+        streaming.is_active = true;
+        let mut cloud = entry("whisper-1");
+        cloud.provider_id = "openai".to_string();
+
+        let mut tui = State::new(vec![local_a, local_b, streaming, cloud]);
+        assert_eq!(tui.tab, ModelTab::LocalStreaming);
+        assert_eq!(
+            tui.selected_entry().map(|e| e.id.as_str()),
+            Some("nemotron-3.5-asr-streaming-0.6b")
+        );
+
+        tui.switch_tab(ModelTab::Local);
+        assert_eq!(tui.tab, ModelTab::Local);
+        assert_eq!(
+            tui.selected_entry().map(|e| e.id.as_str()),
+            Some("whisper-base")
+        );
+        // Move to second item in Local tab, switch to Cloud, then back to Local.
+        tui.selected = Some(1);
+        tui.tab_selections[ModelTab::Local.index()] = Some(1);
+        tui.switch_tab(ModelTab::Cloud);
+        assert_eq!(
+            tui.selected_entry().map(|e| e.id.as_str()),
+            Some("whisper-1")
+        );
+        tui.switch_tab(ModelTab::Local);
+        assert_eq!(
+            tui.selected_entry().map(|e| e.id.as_str()),
+            Some("whisper-small")
+        );
+    }
+
+    #[test]
+    fn streaming_activation_prompts_to_start_daemon_only_when_daemon_is_off() {
+        let mut streaming = entry("nemotron");
+        streaming.provider_id = "parakeet".to_string();
+        streaming.streaming = true;
+
+        let non_streaming = entry("base");
+
+        assert!(should_prompt_start_daemon(&streaming, &DaemonStatus::Off));
+        assert!(!should_prompt_start_daemon(
+            &streaming,
+            &daemon_on("nemotron")
+        ));
+        assert!(!should_prompt_start_daemon(
+            &streaming,
+            &DaemonStatus::Starting
+        ));
+        assert!(!should_prompt_start_daemon(
+            &streaming,
+            &DaemonStatus::Stopping
+        ));
+        assert!(!should_prompt_start_daemon(
+            &non_streaming,
+            &DaemonStatus::Off
+        ));
     }
 
     #[test]
@@ -979,6 +1177,7 @@ mod tests {
             category: None,
             sha256: None,
             group_id: None,
+            streaming: false,
         }];
         let mut tui = State::new(entries.clone());
 
@@ -1010,6 +1209,7 @@ mod tests {
             category: None,
             sha256: None,
             group_id: None,
+            streaming: false,
         }
     }
 
@@ -1160,7 +1360,7 @@ mod tests {
     /// is covered here, so the footer and the handlers cannot drift apart.
     #[test]
     fn footer_keys_are_handled_in_every_mode() {
-        use KeyCode::{Char, Delete, Down, Enter, Esc, Tab, Up};
+        use KeyCode::{Char, Delete, Down, Enter, Esc, Left, Right, Tab, Up};
         type Case = (&'static str, &'static [KeyCode], fn(&Handled) -> bool);
         let accept: fn(&Handled) -> bool = |h| matches!(h, Handled::Msg(Msg::Accept));
         let dismiss: fn(&Handled) -> bool = |h| matches!(h, Handled::Msg(Msg::Dismiss));
@@ -1170,6 +1370,9 @@ mod tests {
                 vec![
                     ("↑↓", &[Up, Down], |h| {
                         matches!(h, Handled::Msg(Msg::Select(_)))
+                    }),
+                    ("←→", &[Left, Right], |h| {
+                        matches!(h, Handled::Msg(Msg::PrevTab | Msg::NextTab))
                     }),
                     ("↵", &[Enter], |h| {
                         matches!(h, Handled::Msg(Msg::Activate(_)))
@@ -1214,6 +1417,13 @@ mod tests {
             ),
             (
                 Mode::ConfirmDelete { entry: entry("b") },
+                vec![
+                    ("y/↵", &[Char('y'), Enter], accept),
+                    ("n/esc", &[Char('n'), Esc], dismiss),
+                ],
+            ),
+            (
+                Mode::ConfirmStartDaemon { entry: entry("b") },
                 vec![
                     ("y/↵", &[Char('y'), Enter], accept),
                     ("n/esc", &[Char('n'), Esc], dismiss),
@@ -1410,5 +1620,186 @@ mod tests {
             std::env::remove_var("XDG_CONFIG_HOME");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clicking_tab_or_pressing_tab_keeps_models_list_focused_for_enter_and_navigation() {
+        use ratcn::runtime::{Modifiers, MouseButton, MouseEvent, MouseKind};
+
+        let local_a = entry("whisper-a");
+        let local_b = entry("whisper-b");
+        let mut streaming_a = entry("nemotron");
+        streaming_a.provider_id = "parakeet".to_string();
+        streaming_a.streaming = true;
+        let mut streaming_b = entry("moonshine-tiny");
+        streaming_b.provider_id = "moonshine".to_string();
+        streaming_b.streaming = true;
+
+        let mut state = State::new(vec![local_a, local_b, streaming_a, streaming_b]);
+        let mut ratcn = runtime();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+
+        let render_and_dispatch =
+            |state: &mut State,
+             ratcn: &mut Ratcn<State, Msg>,
+             terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+             event: Event|
+             -> Option<Msg> {
+                terminal
+                    .draw(|frame| {
+                        session::render(
+                            frame,
+                            ratcn,
+                            state,
+                            &ratcn::Theme::default_dark(),
+                            Chrome {
+                                title: None,
+                                footer: "",
+                                toasts: None,
+                            },
+                            |ctx, body| declare(ctx, body, state),
+                        )
+                    })
+                    .unwrap();
+                match ratcn.handle_event(event.clone(), state) {
+                    ratcn::runtime::EventResult::Emit(msg) => Some(msg),
+                    ratcn::runtime::EventResult::Ignored => shortcut(&state.mode, &event),
+                    ratcn::runtime::EventResult::Consumed => None,
+                }
+            };
+
+        // 1. Pressing Tab in Mode::Browse must not strand focus on "tabs".
+        if let Some(Msg::Focus(focus)) =
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, key(KeyCode::Tab))
+        {
+            state.apply_focus(focus);
+        }
+        assert!(state.focus.contains_path(["models"]));
+        assert!(matches!(
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, key(KeyCode::Enter)),
+            Some(Msg::Activate(0))
+        ));
+
+        // 2. Clicking the "Local Streaming" tab (find its cell in the rendered buffer).
+        let buf = terminal.backend().buffer();
+        let mut streaming_pos = None;
+        for y in 0..buf.area.height {
+            let row_text: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(col) = row_text.find("Local Streaming") {
+                streaming_pos = Some((col as u16 + 1, y));
+                break;
+            }
+        }
+        let (x, y) = streaming_pos.expect("Local Streaming tab rendered");
+        let down = Event::Mouse(MouseEvent {
+            kind: MouseKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: Modifiers::NONE,
+        });
+        if let Some(Msg::Focus(focus)) =
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, down)
+        {
+            state.apply_focus(focus);
+        }
+        let click = Event::Mouse(MouseEvent {
+            kind: MouseKind::Up(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: Modifiers::NONE,
+        });
+        if let Some(Msg::SwitchTab(tab)) =
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, click)
+        {
+            state.switch_tab(tab);
+        }
+        assert_eq!(state.tab, ModelTab::LocalStreaming);
+        assert!(state.focus.contains_path(["models"]));
+
+        // Enter immediately activates the selected streaming model, and Down moves to the next one.
+        assert!(matches!(
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, key(KeyCode::Enter)),
+            Some(Msg::Activate(2))
+        ));
+        assert!(matches!(
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, key(KeyCode::Down)),
+            Some(Msg::Select(3))
+        ));
+
+        // 3. Switching to the empty Cloud tab and back to Local Streaming restores list focus.
+        state.switch_tab(ModelTab::Cloud);
+        assert_eq!(state.selected, None);
+        assert!(matches!(
+            render_and_dispatch(&mut state, &mut ratcn, &mut terminal, key(KeyCode::Left)),
+            Some(Msg::PrevTab | Msg::SwitchTab(ModelTab::LocalStreaming))
+        ));
+        state.switch_tab(ModelTab::LocalStreaming);
+        assert!(state.focus.contains_path(["models"]));
+    }
+
+    #[test]
+    fn custom_model_error_allows_reusing_cloud_or_external_profile_ids() {
+        let mut cloud = entry("whisper-1");
+        cloud.provider_id = "openai".to_string();
+        let mut cmd = entry("my-script");
+        cmd.provider_id = "command".to_string();
+        let local = entry("base");
+
+        let entries = vec![cloud, cmd, local];
+        assert_eq!(
+            custom_model_error(&entries, "whisper-1", "My Whisper"),
+            None
+        );
+        assert_eq!(custom_model_error(&entries, "my-script", "My Local"), None);
+        assert!(custom_model_error(&entries, "base", "Duplicate Local").is_some());
+    }
+
+    #[test]
+    fn refresh_preserves_selections_across_all_tabs() {
+        with_isolated_models_dir(|models_dir| {
+            let config_dir = models_dir.parent().unwrap().join(".config/ostt");
+            fs::create_dir_all(&config_dir).expect("create config dir");
+            fs::write(
+                config_dir.join("ostt.toml"),
+                "[audio]\ndevice = \"default\"\n",
+            )
+            .expect("write ostt.toml");
+
+            let mut local_a = registry_entry("local-a");
+            local_a.group_id = Some("ggerganov".to_string());
+            let mut local_b = registry_entry("local-b");
+            local_b.group_id = Some("ggerganov".to_string());
+            let mut stream_a = registry_entry("stream-a");
+            stream_a.provider_id = "parakeet".to_string();
+            stream_a.streaming = true;
+            let registry = vec![local_a, local_b, stream_a];
+
+            let entries = build_local_model_entries(&registry, None);
+            let mut state = State::new(entries);
+            assert_eq!(state.tab, ModelTab::Local);
+            // Move selection in Local to local-b (index 1), then switch to LocalStreaming.
+            state.selected = Some(1);
+            state.tab_selections[ModelTab::Local.index()] = Some(1);
+            state.switch_tab(ModelTab::LocalStreaming);
+            assert_eq!(
+                state.selected_entry().map(|e| e.id.as_str()),
+                Some("stream-a")
+            );
+
+            state
+                .refresh(&LocalModelState::default(), &registry)
+                .expect("refresh");
+            assert_eq!(state.tab, ModelTab::LocalStreaming);
+            assert_eq!(
+                state.selected_entry().map(|e| e.id.as_str()),
+                Some("stream-a")
+            );
+            state.switch_tab(ModelTab::Local);
+            assert_eq!(
+                state.selected_entry().map(|e| e.id.as_str()),
+                Some("local-b")
+            );
+        });
     }
 }

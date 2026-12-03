@@ -34,6 +34,10 @@ pub(super) fn paragraph(entry: &ModelEntry) -> Paragraph<'static> {
         )),
         Line::from(format!("Url: {}", entry.url)),
         Line::from(format!(
+            "Streaming: {}",
+            if entry.streaming { "Yes" } else { "No" }
+        )),
+        Line::from(format!(
             "Downloaded: {}",
             if entry.is_downloaded { "Yes" } else { "No" }
         )),
