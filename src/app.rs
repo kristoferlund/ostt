@@ -138,6 +138,18 @@ impl ListFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DownloadFormat {
+    Text,
+    Jsonl,
+}
+
+impl DownloadFormat {
+    fn is_jsonl(self) -> bool {
+        matches!(self, Self::Jsonl)
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Record audio with real-time visualization (default)
@@ -501,6 +513,9 @@ enum LocalModelCommand {
     Download {
         #[arg(value_name = "MODEL_ID|PROVIDER/MODEL")]
         model_id: String,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = DownloadFormat::Text)]
+        format: DownloadFormat,
     },
     /// Remove a downloaded local model
     Remove {
@@ -840,6 +855,11 @@ fn cli_uses_json_inner(cli: &Cli, inspect_launch: bool) -> bool {
                         } | ModelCommand::Params {
                             format: ListFormat::Json,
                             ..
+                        } | ModelCommand::Local {
+                            command: LocalModelCommand::Download {
+                                format: DownloadFormat::Jsonl,
+                                ..
+                            }
                         }
                     )
                 )
@@ -1218,8 +1238,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 commands::model::handle_model_select(model).await?
             }
             Some(ModelCommand::Local { command }) => match command {
-                LocalModelCommand::Download { model_id } => {
-                    commands::model::handle_model_local_download(model_id).await?
+                LocalModelCommand::Download { model_id, format } => {
+                    commands::model::handle_model_local_download(model_id, format.is_jsonl())
+                        .await?
                 }
                 LocalModelCommand::Remove { model_id } => {
                     commands::model::handle_model_local_remove(model_id).await?
@@ -2006,5 +2027,17 @@ mod tests {
         let cli = Cli::try_parse_from(["ostt", "process", "1", "clean", "--format", "json"])
             .expect("parse cli");
         assert!(!cli_uses_json(&cli));
+
+        let cli = Cli::try_parse_from([
+            "ostt",
+            "model",
+            "local",
+            "download",
+            "parakeet-ultra",
+            "--format",
+            "jsonl",
+        ])
+        .expect("parse cli");
+        assert!(cli_uses_json(&cli));
     }
 }
