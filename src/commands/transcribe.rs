@@ -7,6 +7,7 @@
 use super::output;
 use crate::process;
 use crate::{config, history, transcription};
+use serde::Serialize;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -71,6 +72,140 @@ pub enum AudioInputFormat {
     S16le,
 }
 
+/// Output format for `ostt transcribe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscribeFormat {
+    Text,
+    Json,
+    Jsonl,
+}
+
+impl TranscribeFormat {
+    pub(crate) fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+
+    pub(crate) fn is_jsonl(self) -> bool {
+        matches!(self, Self::Jsonl)
+    }
+
+    pub(crate) fn uses_json_errors(self) -> bool {
+        matches!(self, Self::Json | Self::Jsonl)
+    }
+}
+
+/// JSONL event emitted on stdout by `ostt transcribe - --stream --format jsonl`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum StreamOutputEvent {
+    Partial {
+        committed: String,
+        tentative: String,
+    },
+    Final {
+        #[serde(flatten)]
+        result: output::TranscriptionResult,
+    },
+}
+
+/// Writes deduplicated `partial` events and the terminal `final` event as
+/// flushed single-line JSON objects.
+struct JsonlStreamEmitter<W: Write> {
+    writer: W,
+    last_partial: Option<(String, String)>,
+}
+
+impl<W: Write> JsonlStreamEmitter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            last_partial: None,
+        }
+    }
+
+    fn emit_partial(&mut self, committed: String, tentative: String) -> anyhow::Result<()> {
+        if self.last_partial.is_none() && committed.is_empty() && tentative.is_empty() {
+            return Ok(());
+        }
+        if self
+            .last_partial
+            .as_ref()
+            .is_some_and(|(c, t)| *c == committed && *t == tentative)
+        {
+            return Ok(());
+        }
+        let line = serde_json::to_string(&StreamOutputEvent::Partial {
+            committed: committed.clone(),
+            tentative: tentative.clone(),
+        })?;
+        writeln!(self.writer, "{line}")?;
+        self.writer.flush()?;
+        self.last_partial = Some((committed, tentative));
+        Ok(())
+    }
+
+    fn emit_final(&mut self, result: output::TranscriptionResult) -> anyhow::Result<()> {
+        let line = serde_json::to_string(&StreamOutputEvent::Final { result })?;
+        writeln!(self.writer, "{line}")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}
+
+/// Chunk size (100 ms of 16 kHz mono s16le PCM) for streaming stdin reads.
+/// Smaller pipe writes (e.g. 20 ms = 640 bytes) are delivered immediately by `read()`.
+const STREAM_STDIN_CHUNK_BYTES: usize = 3200;
+
+fn read_s16le_stream<R: Read>(
+    mut reader: R,
+    tx: tokio::sync::mpsc::Sender<crate::transcription::api::local::PcmStreamItem>,
+) {
+    use crate::transcription::api::local::PcmStreamItem;
+
+    let mut buf = [0u8; STREAM_STDIN_CHUNK_BYTES];
+    let mut pending_byte: Option<u8> = None;
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = match read_chunk(&mut reader, &mut buf, "stdin") {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                let _ = tx.blocking_send(PcmStreamItem::Error(err));
+                return;
+            }
+        };
+        total_bytes = total_bytes.saturating_add(n as u64);
+
+        let mut out = Vec::with_capacity(n + usize::from(pending_byte.is_some()));
+        if let Some(prev) = pending_byte.take() {
+            out.push(prev);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if !out.len().is_multiple_of(2) {
+            pending_byte = out.pop();
+        }
+        if !out.is_empty() && tx.blocking_send(PcmStreamItem::Bytes(out)).is_err() {
+            return;
+        }
+    }
+
+    if total_bytes == 0 {
+        let _ = tx.blocking_send(PcmStreamItem::Error(anyhow::anyhow!(
+            "No audio data received from stdin."
+        )));
+        return;
+    }
+    if pending_byte.is_some() {
+        let _ = tx.blocking_send(PcmStreamItem::Error(anyhow::anyhow!(
+            "Raw s16le PCM input from stdin has an odd byte count ({total_bytes}); expected 2 bytes per 16-bit sample."
+        )));
+        return;
+    }
+
+    let _ = tx.blocking_send(PcmStreamItem::Eof);
+}
+
 /// Handles transcription of a pre-recorded audio file or audio read from stdin.
 ///
 /// Transcribes the given audio file (or stdin when `file` is `-`) using the
@@ -86,6 +221,7 @@ pub async fn handle_transcribe(
         file,
         input_format,
         sample_rate,
+        stream,
         clipboard,
         paste,
         output_file,
@@ -93,10 +229,16 @@ pub async fn handle_transcribe(
         attachment,
         model_override,
         param_overrides,
-        json,
+        format,
     } = options;
 
-    output::reject_picker_for_json(json, process.as_deref())?;
+    if format.is_jsonl() && process.as_deref() == Some("") {
+        return Err(crate::error::InvalidArguments::usage(
+            "Cannot combine --format jsonl with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
+        )
+        .into());
+    }
+    output::reject_picker_for_json(format.is_json(), process.as_deref())?;
     let from_stdin = file == Path::new("-");
     if from_stdin && process.as_deref() == Some("") {
         return Err(crate::error::InvalidArguments::usage(
@@ -104,9 +246,9 @@ pub async fn handle_transcribe(
         )
         .into());
     }
-    if sample_rate.is_some() && input_format.is_none() {
+    if sample_rate.is_some() && input_format.is_none() && !stream {
         return Err(crate::error::InvalidArguments::usage(
-            "--sample-rate requires --input-format.",
+            "--sample-rate requires --input-format or --stream.",
         )
         .into());
     }
@@ -116,6 +258,32 @@ pub async fn handle_transcribe(
         ))
         .into());
     }
+    if stream {
+        if !from_stdin {
+            return Err(crate::error::InvalidArguments::usage(
+                "--stream requires stdin ('-') as input.",
+            )
+            .into());
+        }
+        if format.is_json() {
+            return Err(crate::error::InvalidArguments::usage(
+                "Cannot combine --stream with --format json; use --format jsonl or --format text.",
+            )
+            .into());
+        }
+        if let Some(rate) = sample_rate {
+            if rate != DEFAULT_PCM_SAMPLE_RATE {
+                return Err(crate::error::InvalidArguments::usage(format!(
+                    "Streaming requires {DEFAULT_PCM_SAMPLE_RATE} Hz mono s16le PCM (got {rate} Hz)."
+                ))
+                .into());
+            }
+        }
+    } else if format.is_jsonl() {
+        return Err(
+            crate::error::InvalidArguments::usage("--format jsonl requires --stream.").into(),
+        );
+    }
 
     process::check_requested_action(&config_data.process, process.as_deref())?;
 
@@ -124,16 +292,29 @@ pub async fn handle_transcribe(
         return Err(crate::error::AudioFileNotFound(file).into());
     }
 
-    let context = transcription::build_context(config_data, model_override, param_overrides)?;
+    let context = match transcription::build_context(config_data, model_override, param_overrides) {
+        Ok(context) => context,
+        Err(err)
+            if stream
+                && matches!(
+                    crate::error::classify(&err),
+                    crate::error::ErrorKind::MissingApiKey
+                ) =>
+        {
+            return Err(crate::error::StreamingNotSupported(
+                "Cloud models do not support streaming transcription. Streaming requires a local model with streaming support."
+                    .to_string(),
+            )
+            .into());
+        }
+        Err(err) => return Err(err),
+    };
 
     // Local models need a 16 kHz mono 16-bit PCM WAV. Stdin, raw PCM, and audio
     // files in any other format go through a temporary file (converted with ffmpeg
     // when needed), so `ostt transcribe clip.mp3` and `ostt transcribe - < clip.mp3`
     // behave the same.
     let is_local = context.config.provider.is_local();
-    let convert_file_for_local =
-        !from_stdin && input_format.is_none() && is_local && !is_ready_local_wav(&file);
-    let use_temp_audio = from_stdin || input_format.is_some() || convert_file_for_local;
 
     // Fail fast if a local model is not downloaded, before blocking on stdin or
     // invoking ffmpeg. Checked for every local input so the error is the same
@@ -143,6 +324,24 @@ pub async fn handle_transcribe(
             &context.selected_model.model_id,
         )?;
     }
+
+    if stream {
+        return handle_streaming_transcribe(
+            config_data,
+            context,
+            clipboard,
+            paste,
+            output_file,
+            process,
+            attachment,
+            format,
+        )
+        .await;
+    }
+
+    let convert_file_for_local =
+        !from_stdin && input_format.is_none() && is_local && !is_ready_local_wav(&file);
+    let use_temp_audio = from_stdin || input_format.is_some() || convert_file_for_local;
 
     let (text, transcription_ms) = if use_temp_audio {
         prepare_and_transcribe_temp_audio(
@@ -186,16 +385,128 @@ pub async fn handle_transcribe(
         &outcome,
     );
     let has_explicit_target = output_file.is_some() || clipboard || paste;
-    output::deliver_transcription_result(result, outcome, json, has_explicit_target, |text| {
-        output::write_text(
-            text,
-            output_file,
-            clipboard,
-            paste,
-            &config_data.output.paste,
-            "Output text",
-        )
-    })
+    output::deliver_transcription_result(
+        result,
+        outcome,
+        format.is_json(),
+        has_explicit_target,
+        |text| {
+            output::write_text(
+                text,
+                output_file,
+                clipboard,
+                paste,
+                &config_data.output.paste,
+                "Output text",
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_streaming_transcribe(
+    config_data: &config::OsttConfig,
+    context: transcription::context::TranscriptionContext,
+    clipboard: bool,
+    paste: bool,
+    output_file: Option<String>,
+    process: Option<String>,
+    attachment: Option<&Path>,
+    format: TranscribeFormat,
+) -> Result<(), anyhow::Error> {
+    if !context.config.provider.is_local() {
+        return Err(crate::error::StreamingNotSupported(format!(
+            "Model '{}/{}' does not support streaming transcription. Streaming requires a local model with streaming support.",
+            context.selected_model.provider_id, context.selected_model.model_id
+        ))
+        .into());
+    }
+
+    tracing::info!("Streaming raw s16le PCM audio from stdin ({DEFAULT_PCM_SAMPLE_RATE} Hz, mono)");
+    let transcription_started = std::time::Instant::now();
+    let session = crate::transcription::api::local::open_stream(&context.config).await?;
+
+    // Use a detached OS thread rather than `tokio::task::spawn_blocking` so
+    // `#[tokio::main]` runtime shutdown does not hang indefinitely if stdout
+    // hits BrokenPipe or the daemon errors while the stdin pipe is still open.
+    let (pcm_tx, pcm_rx) = tokio::sync::mpsc::channel(32);
+    std::thread::Builder::new()
+        .name("ostt-stdin-pcm".to_string())
+        .spawn(move || {
+            read_s16le_stream(std::io::stdin().lock(), pcm_tx);
+        })
+        .map_err(|err| anyhow::anyhow!("Failed to spawn stdin audio reader thread: {err}"))?;
+
+    let mut emitter = format
+        .is_jsonl()
+        .then(|| JsonlStreamEmitter::new(std::io::stdout()));
+
+    let text = session
+        .run(pcm_rx, |partial| {
+            if let Some(ref mut emitter) = emitter {
+                emitter.emit_partial(partial.committed, partial.tentative)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| match err {
+            crate::transcription::api::local::StreamRunError::Input(e)
+            | crate::transcription::api::local::StreamRunError::Output(e) => e,
+            crate::transcription::api::local::StreamRunError::StreamingNotSupported(msg) => {
+                crate::error::StreamingNotSupported(msg).into()
+            }
+            crate::transcription::api::local::StreamRunError::Provider(e) => {
+                tracing::error!("Transcription failed: {e}");
+                anyhow::Error::new(crate::error::ProviderError(e))
+            }
+        })?;
+    let transcription_ms = output::elapsed_ms(transcription_started);
+
+    let raw_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
+    tracing::debug!("Streaming transcription completed: {}", raw_text);
+
+    let history_id = history::save_transcription(&raw_text)?;
+    let outcome = process::run_requested_action(
+        &config_data.process,
+        &raw_text,
+        &context.keywords,
+        process.as_deref(),
+        attachment,
+    )
+    .await;
+    let result = output::TranscriptionResult::new(
+        &context.selected_model,
+        raw_text,
+        history_id,
+        transcription_ms,
+        &outcome,
+    );
+    let has_explicit_target = output_file.is_some() || clipboard || paste;
+
+    if let Some(ref mut emitter) = emitter {
+        if has_explicit_target {
+            output::write_text(
+                &result.text,
+                output_file,
+                clipboard,
+                paste,
+                &config_data.output.paste,
+                "Output text",
+            )?;
+        }
+        emitter.emit_final(result)?;
+        return outcome.into_result();
+    }
+
+    output::write_text(
+        &result.text,
+        output_file,
+        clipboard,
+        paste,
+        &config_data.output.paste,
+        "Output text",
+    )?;
+    outcome.into_result()
 }
 
 async fn prepare_and_transcribe_temp_audio(
@@ -660,6 +971,7 @@ pub struct TranscribeOptions<'a> {
     pub file: PathBuf,
     pub input_format: Option<AudioInputFormat>,
     pub sample_rate: Option<u32>,
+    pub stream: bool,
     pub clipboard: bool,
     pub paste: bool,
     pub output_file: Option<String>,
@@ -667,7 +979,7 @@ pub struct TranscribeOptions<'a> {
     pub attachment: Option<&'a Path>,
     pub model_override: Option<config::SelectedModel>,
     pub param_overrides: &'a [String],
-    pub json: bool,
+    pub format: TranscribeFormat,
 }
 
 #[cfg(test)]
@@ -1026,5 +1338,106 @@ mod tests {
             source.exists(),
             "the user's source file must never be removed"
         );
+    }
+
+    #[test]
+    fn jsonl_stream_emitter_deduplicates_partials_and_emits_workstream_a_final_shape() {
+        let mut buf = Vec::new();
+        let mut emitter = JsonlStreamEmitter::new(&mut buf);
+
+        // Empty initial snapshot is suppressed.
+        emitter.emit_partial(String::new(), String::new()).unwrap();
+        emitter.emit_partial("Hej".into(), " då".into()).unwrap();
+        // Identical snapshot is suppressed.
+        emitter.emit_partial("Hej".into(), " då".into()).unwrap();
+        // Mid-stream retraction back to empty is emitted (and updates dedup state).
+        emitter.emit_partial(String::new(), String::new()).unwrap();
+        emitter
+            .emit_partial("Hej då".into(), String::new())
+            .unwrap();
+
+        let model = config::SelectedModel {
+            provider_id: "parakeet".to_string(),
+            model_id: "nemotron-3.5-asr-streaming-0.6b".to_string(),
+        };
+        let outcome = crate::process::ProcessOutcome::NotRun;
+        let final_result =
+            output::TranscriptionResult::new(&model, "Hej då.".into(), Some(413), 850, &outcome);
+        emitter.emit_final(final_result).unwrap();
+
+        let lines: Vec<serde_json::Value> = String::from_utf8(buf)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"event": "partial", "committed": "Hej", "tentative": " då"})
+        );
+        assert_eq!(
+            lines[1],
+            serde_json::json!({"event": "partial", "committed": "", "tentative": ""})
+        );
+        assert_eq!(
+            lines[2],
+            serde_json::json!({"event": "partial", "committed": "Hej då", "tentative": ""})
+        );
+        assert_eq!(lines[3]["event"], "final");
+        assert_eq!(lines[3]["text"], "Hej då.");
+        assert_eq!(lines[3]["raw_text"], "Hej då.");
+        assert_eq!(
+            lines[3]["model"],
+            "parakeet/nemotron-3.5-asr-streaming-0.6b"
+        );
+        assert_eq!(lines[3]["provider"], "parakeet");
+        assert_eq!(lines[3]["model_id"], "nemotron-3.5-asr-streaming-0.6b");
+        assert_eq!(lines[3]["history_id"], 413);
+        assert!(lines[3]["process"].is_null());
+        assert_eq!(lines[3]["timing"]["transcription_ms"], 850);
+        assert!(lines[3]["timing"]["process_ms"].is_null());
+    }
+
+    #[test]
+    fn read_s16le_stream_splits_across_odd_chunk_boundaries_and_rejects_empty_or_odd_eof() {
+        use crate::transcription::api::local::PcmStreamItem;
+
+        // 3-byte chunks over 6 bytes -> reassembles into even-length frames + Eof.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        read_s16le_stream(ChunkedReader::new(&[1, 2, 3, 4, 5, 6], 3), tx);
+        let mut collected = Vec::new();
+        let mut saw_eof = false;
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                PcmStreamItem::Bytes(bytes) => {
+                    assert_eq!(bytes.len() % 2, 0);
+                    collected.extend_from_slice(&bytes);
+                }
+                PcmStreamItem::Eof => saw_eof = true,
+                PcmStreamItem::Error(err) => panic!("unexpected error: {err}"),
+            }
+        }
+        assert!(saw_eof);
+        assert_eq!(collected, [1, 2, 3, 4, 5, 6]);
+
+        // Empty stream emits an Error.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        read_s16le_stream(&[][..], tx);
+        match rx.try_recv().unwrap() {
+            PcmStreamItem::Error(err) => assert!(err.to_string().contains("No audio data")),
+            _ => panic!("expected empty stream error"),
+        }
+
+        // Odd byte count emits an Error at EOF.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        read_s16le_stream(ChunkedReader::new(&[1, 2, 3], 2), tx);
+        let mut got_odd_error = false;
+        while let Ok(item) = rx.try_recv() {
+            if let PcmStreamItem::Error(err) = item {
+                assert!(err.to_string().contains("odd byte count"), "{err}");
+                got_odd_error = true;
+            }
+        }
+        assert!(got_odd_error);
     }
 }

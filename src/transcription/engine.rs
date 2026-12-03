@@ -6,7 +6,8 @@ use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 use transcribe_cpp::{
-    Backend, Error, Feature, Model, ModelOptions, RunExtension, RunOptions, WhisperRunOptions,
+    Backend, Error, Feature, Model, ModelOptions, RunExtension, RunOptions, StreamOptions,
+    WhisperRunOptions,
 };
 
 use crate::transcription::local_models::ModelError;
@@ -122,6 +123,123 @@ pub(crate) fn transcribe(
     let text = transcript.text.trim();
     if arch == "whisper" {
         // Whisper invents text such as "[BLANK_AUDIO]" for silence.
+        return Ok(
+            crate::transcription::api::local::filter_obvious_hallucination(text)
+                .unwrap_or_default(),
+        );
+    }
+    Ok(text.to_string())
+}
+
+/// Incremental text snapshot emitted while streaming audio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartialTranscript {
+    pub(crate) committed: String,
+    pub(crate) tentative: String,
+}
+
+/// Messages fed into [`run_stream`].
+pub(crate) enum StreamInput {
+    /// A chunk of 16 kHz mono float32 PCM samples.
+    Audio(Vec<f32>),
+    /// End of input: flush buffered audio and produce the final transcript.
+    End,
+}
+
+/// Returns whether a loaded `Model` advertises streaming capability.
+pub(crate) fn supports_streaming(model: &Model) -> anyhow::Result<bool> {
+    let caps = model
+        .capabilities()
+        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
+    Ok(caps.supports_streaming)
+}
+
+/// Runs a blocking streaming transcription session on `model`.
+///
+/// Validates streaming support and starts the native `Stream` before signaling
+/// `on_ready()`, so callers can fail fast (e.g. with [`StreamingNotSupported`])
+/// before blocking on stdin. Invokes `on_partial` whenever `(committed,
+/// tentative)` changes, and returns the final full transcript after
+/// [`StreamInput::End`]. If `rx` closes without `End`, the stream is abandoned
+/// cleanly without finalizing.
+pub(crate) fn run_stream(
+    model: &Model,
+    model_display: &str,
+    config: &LocalTranscriptionConfig,
+    rx: &mut tokio::sync::mpsc::Receiver<StreamInput>,
+    on_ready: impl FnOnce(),
+    mut on_partial: impl FnMut(PartialTranscript) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    if !supports_streaming(model)? {
+        return Err(crate::error::StreamingNotSupported(format!(
+            "Model '{model_display}' does not support streaming transcription."
+        ))
+        .into());
+    }
+
+    let mut session = model
+        .session()
+        .map_err(|err| anyhow::anyhow!("Failed to create transcription session: {err}"))?;
+    let arch = model.arch();
+    let run_opts = run_options(&arch, |feature| model.supports(feature), config);
+    let stream_opts = StreamOptions::default();
+    let mut stream = session
+        .stream(&run_opts, &stream_opts)
+        .map_err(|err| match err {
+            Error::NotImplemented(_) => anyhow::Error::new(crate::error::StreamingNotSupported(
+                format!("Model '{model_display}' does not support streaming transcription."),
+            )),
+            other => anyhow::anyhow!("Failed to start streaming transcription: {other}"),
+        })?;
+
+    on_ready();
+
+    let mut last_committed = String::new();
+    let mut last_tentative = String::new();
+    let mut saw_end = false;
+
+    while let Some(msg) = rx.blocking_recv() {
+        match msg {
+            StreamInput::Audio(samples) => {
+                if samples.is_empty() {
+                    continue;
+                }
+                let update = stream
+                    .feed(&samples)
+                    .map_err(|err| anyhow::anyhow!("Streaming transcription failed: {err}"))?;
+                if update.committed_changed || update.tentative_changed {
+                    let snapshot = stream.text();
+                    if snapshot.committed != last_committed || snapshot.tentative != last_tentative
+                    {
+                        last_committed = snapshot.committed.clone();
+                        last_tentative = snapshot.tentative.clone();
+                        on_partial(PartialTranscript {
+                            committed: snapshot.committed,
+                            tentative: snapshot.tentative,
+                        })?;
+                    }
+                }
+            }
+            StreamInput::End => {
+                saw_end = true;
+                break;
+            }
+        }
+    }
+
+    if !saw_end {
+        anyhow::bail!("Streaming transcription cancelled before end of audio");
+    }
+
+    stream
+        .finalize()
+        .map_err(|err| anyhow::anyhow!("Failed to finalize streaming transcription: {err}"))?;
+
+    // Always read `full` rather than `committed` so the final transcript includes
+    // any trailing tentative words and matches the authoritative model output.
+    let final_snapshot = stream.text();
+    let text = final_snapshot.full.trim();
+    if arch == "whisper" {
         return Ok(
             crate::transcription::api::local::filter_obvious_hallucination(text)
                 .unwrap_or_default(),
