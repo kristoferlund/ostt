@@ -40,7 +40,7 @@ pub async fn handle_transcribe(
     process::check_requested_action(&config_data.process, process.as_deref())?;
     // Validate the input file exists
     if !file.exists() {
-        return Err(anyhow::anyhow!("Audio file not found: {}", file.display()));
+        return Err(crate::error::AudioFileNotFound(file).into());
     }
 
     tracing::info!("Transcribing file: {}", file.display());
@@ -54,7 +54,7 @@ pub async fn handle_transcribe(
         .await
         .map_err(|e| {
             tracing::error!("Transcription failed: {e}");
-            anyhow::anyhow!("Transcription failed: {e}")
+            anyhow::Error::new(crate::error::ProviderError(e))
         })?;
     let transcription_ms = output::elapsed_ms(transcription_started);
 

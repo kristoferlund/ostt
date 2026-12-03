@@ -289,9 +289,10 @@ fn find_action(process_config: &ProcessConfig, action_id: &str) -> anyhow::Resul
         .get_action(action_id)
         .cloned()
         .ok_or_else(|| {
-            anyhow::anyhow!(
+            crate::error::InvalidArguments::new(format!(
                 "Unknown action '{action_id}'. Use 'ostt process list' to see available actions."
-            )
+            ))
+            .into()
         })
 }
 

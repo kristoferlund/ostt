@@ -229,8 +229,8 @@ fn transcribe_json_covers_no_action_success_and_failed_action() {
         json["process"]["error"]
     );
     assert!(json["timing"]["process_ms"].is_u64());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.starts_with("Error: "), "stderr: {stderr}");
+    let stderr: Value = serde_json::from_slice(&output.stderr).expect("JSON error on stderr");
+    assert_eq!(stderr["error"]["kind"], "process_failed");
 }
 
 #[test]
@@ -377,13 +377,15 @@ fn transcribe_json_exits_1_with_empty_stdout_on_unknown_action_or_missing_file()
     let output = env.run(&["transcribe", audio, "-p", "nonexistent", "--format", "json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("Error: "));
+    let stderr: Value = serde_json::from_slice(&output.stderr).expect("JSON error on stderr");
+    assert_eq!(stderr["error"]["kind"], "invalid_arguments");
 
     let missing = env.root.path().join("does-not-exist.wav");
     let output = env.run(&["transcribe", missing.to_str().unwrap(), "--format", "json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("Error: "));
+    let stderr: Value = serde_json::from_slice(&output.stderr).expect("JSON error on stderr");
+    assert_eq!(stderr["error"]["kind"], "audio_file_not_found");
 }
 
 #[test]

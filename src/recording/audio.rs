@@ -83,8 +83,9 @@ impl AudioRecorder {
             let host = cpal::default_host();
 
             if self.device == "default" {
-                host.default_input_device()
-                    .ok_or_else(|| anyhow!("No audio input device available"))
+                host.default_input_device().ok_or_else(|| {
+                    crate::error::AudioDeviceError::new("No audio input device available").into()
+                })
             } else {
                 // Try to find device by name or index
                 find_device_by_name(&host, &self.device)
@@ -96,19 +97,21 @@ impl AudioRecorder {
             .unwrap_or_else(|_| "Unknown device".to_string());
         tracing::info!("Recording device: {}", device_name);
 
-        let device_config = device
-            .default_input_config()
-            .context("Failed to read input device configuration")?;
+        let device_config = device.default_input_config().map_err(|e| {
+            crate::error::AudioDeviceError::with_source(
+                "Failed to read input device configuration",
+                e.into(),
+            )
+        })?;
         let device_sample_rate = device_config.sample_rate().0;
         let num_channels = device_config.channels() as usize;
         let sample_format = device_config.sample_format();
 
         if device_sample_rate == 0 || num_channels == 0 {
-            return Err(anyhow!(
-                "Invalid audio device configuration: {}Hz, {} channels",
-                device_sample_rate,
-                num_channels
-            ));
+            return Err(crate::error::AudioDeviceError::new(format!(
+                "Invalid audio device configuration: {device_sample_rate}Hz, {num_channels} channels"
+            ))
+            .into());
         }
 
         tracing::debug!(
@@ -130,12 +133,17 @@ impl AudioRecorder {
             SampleFormat::U16 => self.build_typed_stream::<u16>(&device, &stream_config),
             other => Err(anyhow!("Unsupported input sample format: {other:?}")),
         }
-        .context("Failed to create audio input stream")?;
+        .map_err(|e| {
+            crate::error::AudioDeviceError::with_source("Failed to create audio input stream", e)
+        })?;
 
         // Start playback and store stream
-        stream
-            .play()
-            .context("Failed to start audio input stream")?;
+        stream.play().map_err(|e| {
+            crate::error::AudioDeviceError::with_source(
+                "Failed to start audio input stream",
+                e.into(),
+            )
+        })?;
         self.stream = Some(stream);
 
         tracing::debug!("Audio stream started");
@@ -522,23 +530,25 @@ fn find_device_by_name(host: &cpal::Host, device_spec: &str) -> Result<cpal::Dev
     if let Ok(index) = device_spec.parse::<usize>() {
         let devices: Vec<_> = host
             .input_devices()
-            .map_err(|e| anyhow!("Failed to enumerate devices: {e}"))?
+            .map_err(|e| {
+                crate::error::AudioDeviceError::new(format!("Failed to enumerate devices: {e}"))
+            })?
             .collect();
         let len = devices.len();
         if let Some(device) = devices.into_iter().nth(index) {
             return Ok(device);
         }
-        return Err(anyhow!(
-            "Device index {} is out of range (0-{})",
-            index,
+        return Err(crate::error::AudioDeviceError::new(format!(
+            "Device index {index} is out of range (0-{})",
             len.saturating_sub(1)
-        ));
+        ))
+        .into());
     }
 
     // Try to find by name
-    let devices = host
-        .input_devices()
-        .map_err(|e| anyhow!("Failed to enumerate devices: {e}"))?;
+    let devices = host.input_devices().map_err(|e| {
+        crate::error::AudioDeviceError::new(format!("Failed to enumerate devices: {e}"))
+    })?;
 
     for device in devices {
         if let Ok(name) = device.name() {
@@ -548,9 +558,10 @@ fn find_device_by_name(host: &cpal::Host, device_spec: &str) -> Result<cpal::Dev
         }
     }
 
-    Err(anyhow!(
+    Err(crate::error::AudioDeviceError::new(format!(
         "Audio input device '{device_spec}' not found. Use 'ostt config list-devices' to see available devices."
     ))
+    .into())
 }
 
 #[cfg(target_os = "linux")]

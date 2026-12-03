@@ -111,7 +111,9 @@ If an action fails while recording, transcribing or retrying, the unprocessed tr
 Other programs can rely on:
 
 - **Exit status:** 0 on success; 3 when `record`, `transcribe` or `retry` output the unprocessed transcription because processing failed; 2 when the command line cannot be parsed; 1 for any other failure. `ostt launch` exits 0 once the popup is open.
-- **Errors** on stderr, starting with `Error: ` and followed by the causes (`Caused by:`); a command line that cannot be parsed starts with `error: ` instead.
+- **Errors** on stderr:
+  - Without `--format json`: starts with `Error: ` and is followed by the causes (`Caused by:`); a command line that cannot be parsed starts with `error: ` instead.
+  - With `--format json`: one JSON object on stderr, `{"error": {"kind": "...", "message": "...", "causes": [...]}}`, where `kind` is one of `no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `invalid_arguments`, or `other`.
 - **JSON lists** with `--format json`, an empty list when there is nothing to list:
   - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), `prompt_in_args`, and `error` when the action's agent is unknown or not valid.
   - `ostt agent list`: `id`, `name`, `installed`, `path`, `images`, `prompt_in_args`, `builtin`; an agent defined but not valid has `id`, `name` and `error`.

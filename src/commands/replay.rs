@@ -32,10 +32,7 @@ pub async fn handle_replay(recording_index: Option<usize>) -> Result<(), anyhow:
     let audio_path = &all_recordings[index - 1];
 
     if !audio_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Audio file not found: {}",
-            audio_path.display()
-        ));
+        return Err(crate::error::AudioFileNotFound(audio_path.clone()).into());
     }
 
     tracing::info!("Playing recording #{}", index);

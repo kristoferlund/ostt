@@ -61,9 +61,10 @@ fn resolve_selected_model(
             provider_id: provider_id.to_string(),
             model_id: model_id.to_string(),
         }),
-        _ => Err(anyhow::anyhow!(
-            "No transcription model selected. Run 'ostt auth' to add an API key, then 'ostt model' to choose a model."
-        )),
+        _ => Err(crate::error::NoModelSelected(
+            "No transcription model selected. Run 'ostt auth' to add an API key, then 'ostt model' to choose a model.".to_string(),
+        )
+        .into()),
     }
 }
 
@@ -90,11 +91,24 @@ fn config_for_selected_model(
         &selected_model.provider_id,
         &selected_model.model_id,
         &params,
-    )?;
+    )
+    .map_err(map_param_validation_error)?;
     let full_model_id = format!("{}/{}", selected_model.provider_id, selected_model.model_id);
-    super::api::validate_merged_params(&selected_model.provider_id, &full_model_id, &params)?;
+    super::api::validate_merged_params(&selected_model.provider_id, &full_model_id, &params)
+        .map_err(map_param_validation_error)?;
 
     super::config_for_selected_model(ostt_config, selected_model, keywords, params)
+}
+
+fn map_param_validation_error(err: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        crate::error::classify(&err),
+        crate::error::ErrorKind::ModelNotFound | crate::error::ErrorKind::InvalidArguments
+    ) {
+        err
+    } else {
+        crate::error::InvalidArguments::new(err.to_string()).into()
+    }
 }
 
 fn parse_param_overrides(
@@ -106,28 +120,35 @@ fn parse_param_overrides(
     }
 
     let schema = super::api::option_schema(&selected_model.provider_id, &selected_model.model_id)
-        .ok_or_else(|| anyhow::anyhow!("No params are supported for this model"))?;
+        .ok_or_else(|| {
+        crate::error::InvalidArguments::new("No params are supported for this model")
+    })?;
     let full_model_id = format!("{}/{}", selected_model.provider_id, selected_model.model_id);
     let mut parsed = IndexMap::new();
 
     for override_value in overrides {
         let (name, raw_value) = override_value.split_once('=').ok_or_else(|| {
-            anyhow::anyhow!("Invalid --param '{}'. Use key=value.", override_value)
+            crate::error::InvalidArguments::new(format!(
+                "Invalid --param '{override_value}'. Use key=value."
+            ))
         })?;
         if parsed.contains_key(name) {
-            anyhow::bail!("Duplicate --param '{}'.", name);
+            return Err(crate::error::InvalidArguments::new(format!(
+                "Duplicate --param '{name}'."
+            ))
+            .into());
         }
         let Some(spec) = schema.option(name) else {
-            anyhow::bail!(
-                "Invalid param '{}' for '{}'. Supported params: {}.",
-                name,
-                full_model_id,
+            return Err(crate::error::InvalidArguments::new(format!(
+                "Invalid param '{name}' for '{full_model_id}'. Supported params: {}.",
                 schema.option_names().join(", ")
-            );
+            ))
+            .into());
         };
         parsed.insert(
             name.to_string(),
-            parse_model_option_value(raw_value, spec.kind)?,
+            parse_model_option_value(raw_value, spec.kind)
+                .map_err(|e| crate::error::InvalidArguments::new(e.to_string()))?,
         );
     }
 

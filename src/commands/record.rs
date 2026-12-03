@@ -205,11 +205,27 @@ fn handle_transcription_failure<T>(
     tracing::warn!("Transcription failed: {}", error);
     if json {
         cleanup(tui)?;
-        return Err(anyhow::anyhow!("Transcription failed: {error}"));
+        if error.is::<TranscriptionCancelled>() {
+            return Err(error);
+        }
+        return Err(crate::error::ProviderError(error).into());
     }
     let message = format_recording_error(&error);
     show_error(tui, &message);
     cleanup(tui)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Transcription cancelled")]
+struct TranscriptionCancelled;
+
+#[derive(Debug, thiserror::Error)]
+#[error("local model '{provider}/{model}' is unavailable")]
+struct LocalModelUnavailable {
+    provider: String,
+    model: String,
+    #[source]
+    source: anyhow::Error,
 }
 
 fn run_record_preflight(
@@ -242,12 +258,10 @@ where
         crate::transcription::local_models::resolve_installed_model_path(
             &preflight_context.selected_model.model_id,
         )
-        .map_err(|err| {
-            anyhow::anyhow!(
-                "local model '{}/{}' is unavailable: {err}",
-                preflight_context.selected_model.provider_id,
-                preflight_context.selected_model.model_id
-            )
+        .map_err(|err| LocalModelUnavailable {
+            provider: preflight_context.selected_model.provider_id.clone(),
+            model: preflight_context.selected_model.model_id.clone(),
+            source: err.into(),
         })?;
     }
 
@@ -486,10 +500,11 @@ fn run_recording_loop(
     let mut signal_seen = false;
     loop {
         if let Some(err) = audio_recorder.take_stream_error() {
-            return Err(anyhow::anyhow!(
+            return Err(crate::error::AudioDeviceError::new(format!(
                 "audio input stream from device '{}' failed: {err}",
                 audio_recorder.device()
-            ));
+            ))
+            .into());
         }
 
         if !signal_seen {
@@ -545,10 +560,11 @@ fn run_recording_loop(
 
 /// Builds the "device opened but delivers nothing" error.
 fn no_signal_error(device: &str) -> anyhow::Error {
-    anyhow::anyhow!(
+    crate::error::AudioDeviceError::new(format!(
         "no audio data received from device '{device}' after {}s - the device opened but is not delivering samples",
         NO_SIGNAL_TIMEOUT.as_secs()
-    )
+    ))
+    .into()
 }
 
 fn pick_action_id_with_recording_tui(
@@ -739,7 +755,7 @@ async fn transcribe_recording_with_animation(
     }
 
     if cancelled {
-        return Err(anyhow::anyhow!("Transcription cancelled"));
+        return Err(TranscriptionCancelled.into());
     }
 
     match transcription_handle.await {
@@ -887,6 +903,10 @@ mod tests {
         // without naming the audio stack the obvious conclusion is "ostt is
         // broken", which is what cost them a long debugging session.
         let error = no_signal_error("default");
+        assert_eq!(
+            crate::error::classify(&error),
+            crate::error::ErrorKind::AudioDevice
+        );
 
         let message = format_recording_error(&error);
 
@@ -956,9 +976,13 @@ mod tests {
     fn record_preflight_reports_no_selected_model_before_ffmpeg_check() {
         let config = OsttConfig::default();
 
-        let err = run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok)
-            .unwrap_err()
-            .to_string();
+        let err =
+            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        assert_eq!(
+            crate::error::classify(&err),
+            crate::error::ErrorKind::NoModelSelected
+        );
+        let err = err.to_string();
 
         assert!(err.contains("No transcription model selected"));
         assert!(err.contains("ostt auth"));
@@ -975,9 +999,13 @@ mod tests {
         config.transcription.provider = Some("openai".to_string());
         config.transcription.model = Some("gpt-4o-transcribe".to_string());
 
-        let err = run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok)
-            .unwrap_err()
-            .to_string();
+        let err =
+            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        assert_eq!(
+            crate::error::classify(&err),
+            crate::error::ErrorKind::MissingApiKey
+        );
+        let err = err.to_string();
 
         assert!(err.contains("No API key for OpenAI"));
         assert!(err.contains("ostt auth"));
@@ -1036,9 +1064,13 @@ mod tests {
         config.transcription.provider = Some("whisper".to_string());
         config.transcription.model = Some("missing-local-model".to_string());
 
-        let err = run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok)
-            .unwrap_err()
-            .to_string();
+        let err =
+            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        assert_eq!(
+            crate::error::classify(&err),
+            crate::error::ErrorKind::ModelNotDownloaded
+        );
+        let err = format!("{err:#}");
 
         assert!(err.contains("local model 'whisper/missing-local-model' is unavailable"));
         assert!(err.contains("not downloaded"));
@@ -1305,9 +1337,28 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(state, (false, true));
-        assert!(err
-            .to_string()
-            .contains("Transcription failed: provider down"));
+        assert_eq!(err.to_string(), "Transcription failed");
+        assert_eq!(
+            crate::error::classify(&err),
+            crate::error::ErrorKind::ProviderError
+        );
+        assert!(format!("{err:#}").contains("provider down"));
+
+        // JSON mode user-cancelled transcription classifies as `other`, not `provider_error`.
+        let mut state = (false, false);
+        let err = handle_transcription_failure(
+            &mut state,
+            true,
+            TranscriptionCancelled.into(),
+            |s, _| s.0 = true,
+            |s| {
+                s.1 = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(state, (false, true));
+        assert_eq!(crate::error::classify(&err), crate::error::ErrorKind::Other);
 
         // Human mode: shows TUI error, cleans up, and exits 0 (non-fatal).
         let mut state = (false, false);

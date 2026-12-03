@@ -658,9 +658,10 @@ fn parse_attachment(value: &str) -> Result<PathBuf, String> {
 /// before another subcommand it would be silently ignored.
 fn check_top_level_attach(cli: &Cli) -> anyhow::Result<()> {
     if cli.attach.is_some() && !matches!(cli.command, None | Some(Commands::Launch { .. })) {
-        return Err(anyhow!(
-            "Put --attach after the subcommand, next to its --process."
-        ));
+        return Err(crate::error::InvalidArguments::new(
+            "Put --attach after the subcommand, next to its --process.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -773,6 +774,118 @@ fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Erro
     Ok(())
 }
 
+/// Detects whether raw CLI arguments requested `--format json` or `--format jsonl`
+/// before any `--` separator. Used only when `Cli::try_parse()` fails so usage
+/// errors can still be formatted as structured JSON on stderr.
+fn raw_args_request_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut requested = false;
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.as_ref().to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if let Some(value) = s.strip_prefix("--format=") {
+            match value {
+                "json" | "jsonl" => requested = true,
+                "text" | "table" => requested = false,
+                _ => {}
+            }
+        } else if s == "--format" {
+            if let Some(next) = iter
+                .next()
+                .and_then(|v| v.as_ref().to_str().map(str::to_owned))
+            {
+                match next.as_str() {
+                    "json" | "jsonl" => requested = true,
+                    "text" | "table" => requested = false,
+                    _ => {}
+                }
+            }
+        }
+    }
+    requested
+}
+
+/// Returns whether the parsed CLI command requested JSON output.
+fn cli_uses_json(cli: &Cli) -> bool {
+    cli_uses_json_inner(cli, true)
+}
+
+fn cli_uses_json_inner(cli: &Cli, inspect_launch: bool) -> bool {
+    match &cli.command {
+        None => cli.format.is_some_and(OutputFormat::is_json),
+        Some(Commands::Record { format, .. }) => {
+            (*format).or(cli.format).is_some_and(OutputFormat::is_json)
+        }
+        Some(Commands::Retry { format, .. }) | Some(Commands::Transcribe { format, .. }) => {
+            format.is_json() || cli.format.is_some_and(OutputFormat::is_json)
+        }
+        Some(Commands::Model { command }) => {
+            cli.format.is_some_and(OutputFormat::is_json)
+                || matches!(
+                    command,
+                    Some(
+                        ModelCommand::List {
+                            format: ListFormat::Json,
+                            ..
+                        } | ModelCommand::Current {
+                            format: ListFormat::Json
+                        } | ModelCommand::Params {
+                            format: ListFormat::Json,
+                            ..
+                        }
+                    )
+                )
+        }
+        Some(Commands::Agent {
+            command: AgentCommand::List { format },
+        }) => format.is_json() || cli.format.is_some_and(OutputFormat::is_json),
+        Some(Commands::Keyword {
+            command: Some(KeywordCommand::List { format }),
+        }) => format.is_json() || cli.format.is_some_and(OutputFormat::is_json),
+        Some(Commands::History {
+            command: Some(HistoryCommand::List { format, .. }),
+        }) => format.is_json() || cli.format.is_some_and(OutputFormat::is_json),
+        Some(Commands::Auth {
+            command: Some(AuthCommand::List { format }),
+        }) => format.is_json() || cli.format.is_some_and(OutputFormat::is_json),
+        Some(Commands::Process {
+            index_or_action,
+            action,
+            format,
+            ..
+        }) => {
+            (index_or_action.as_deref() == Some("list") && action.is_none() && format.is_json())
+                || cli.format.is_some_and(OutputFormat::is_json)
+        }
+        Some(Commands::Launch { args }) => {
+            if inspect_launch {
+                let full_args = build_launch_args(cli, args);
+                match Cli::try_parse_from(
+                    std::iter::once("ostt").chain(full_args.iter().map(String::as_str)),
+                ) {
+                    Ok(launched) => return cli_uses_json_inner(&launched, false),
+                    Err(err) if err.exit_code() != 0 => {
+                        return raw_args_request_json(
+                            std::iter::once("ostt").chain(full_args.iter().map(String::as_str)),
+                        );
+                    }
+                    Err(_) => return false,
+                }
+            }
+            cli.format.is_some_and(OutputFormat::is_json)
+        }
+        _ => cli.format.is_some_and(OutputFormat::is_json),
+    }
+}
+
 fn resolve_process_args(
     index_or_action: Option<String>,
     action: Option<String>,
@@ -781,9 +894,10 @@ fn resolve_process_args(
     match (index_or_action, action) {
         (None, None) => Ok((ProcessSource::History(None), None)),
         // The action picker needs the terminal, which stdin no longer is.
-        (Some(first), None) if first == "-" => Err(anyhow!(
-            "Processing text from stdin needs an action: 'ostt process - ACTION'."
-        )),
+        (Some(first), None) if first == "-" => Err(crate::error::InvalidArguments::new(
+            "Processing text from stdin needs an action: 'ostt process - ACTION'.",
+        )
+        .into()),
         (Some(first), None) => match first.parse::<usize>() {
             Ok(index) => Ok((ProcessSource::History(Some(index)), None)),
             Err(_) => Ok((ProcessSource::History(None), Some(first))),
@@ -791,8 +905,8 @@ fn resolve_process_args(
         (Some(first), Some(action)) if first == "-" => Ok((ProcessSource::Stdin, Some(action))),
         (Some(first), Some(action)) => {
             let index = first.parse::<usize>().map_err(|_| {
-                anyhow!(
-                    "Invalid process arguments. Use 'ostt process [INDEX] [ACTION]', 'ostt process [ACTION]' or 'ostt process - ACTION'."
+                crate::error::InvalidArguments::new(
+                    "Invalid process arguments. Use 'ostt process [INDEX] [ACTION]', 'ostt process [ACTION]' or 'ostt process - ACTION'.",
                 )
             })?;
             Ok((ProcessSource::History(Some(index)), Some(action)))
@@ -813,6 +927,8 @@ fn resolve_process_args(
 /// - If logging initialization fails
 /// - If command execution fails (e.g., authentication, recording, history viewing)
 pub async fn run() -> Result<(), anyhow::Error> {
+    crate::error::set_json_errors(false);
+
     // OSTT runs itself as a detached helper to finish a paste after the
     // command that started it has exited.
     let helper: Option<fn(&crate::config::OsttConfig) -> anyhow::Result<()>> = match env::args_os()
@@ -834,8 +950,21 @@ pub async fn run() -> Result<(), anyhow::Error> {
         return helper(&config_data);
     }
 
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.exit_code() != 0 && raw_args_request_json(env::args_os()) {
+                crate::error::set_json_errors(true);
+                return Err(crate::error::InvalidArguments::from_clap(&err).into());
+            }
+            err.exit();
+        }
+    };
+    crate::error::set_json_errors(cli_uses_json(&cli));
     if let Err(err) = validate_cli(&cli) {
+        if crate::error::json_errors_enabled() {
+            return Err(crate::error::InvalidArguments::from_clap(&err).into());
+        }
         err.exit();
     }
     check_top_level_attach(&cli)?;
@@ -1223,7 +1352,10 @@ fn ensure_single_output_mode(
 ) -> anyhow::Result<()> {
     let selected = usize::from(clipboard) + usize::from(paste) + usize::from(output.is_some());
     if selected > 1 {
-        anyhow::bail!("Choose one output mode: stdout, --clipboard, --output, or --paste.");
+        return Err(crate::error::InvalidArguments::new(
+            "Choose one output mode: stdout, --clipboard, --output, or --paste.",
+        )
+        .into());
     }
     Ok(())
 }
@@ -1810,5 +1942,69 @@ mod tests {
         let err = validate_cli(&cli).expect_err("expected conflict");
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("--format"), "{err}");
+    }
+
+    #[test]
+    fn raw_args_and_cli_json_detection_handle_edge_cases() {
+        assert!(raw_args_request_json([
+            "ostt",
+            "transcribe",
+            "--format",
+            "json",
+            "--bogus"
+        ]));
+        assert!(raw_args_request_json([
+            "ostt",
+            "transcribe",
+            "--format=json",
+            "--bogus"
+        ]));
+        assert!(raw_args_request_json([
+            "ostt", "model", "local", "download", "x", "--format", "jsonl"
+        ]));
+        assert!(raw_args_request_json([
+            "ostt",
+            "transcribe",
+            "--format",
+            "json",
+            "--format",
+            "invalid"
+        ]));
+        assert!(!raw_args_request_json([
+            "ostt",
+            "transcribe",
+            "--format",
+            "json",
+            "--format",
+            "text"
+        ]));
+        assert!(!raw_args_request_json([
+            "ostt",
+            "transcribe",
+            "--",
+            "--format",
+            "json"
+        ]));
+        assert!(!raw_args_request_json(["ostt", "transcribe", "--bogus"]));
+
+        // `record --format text` overrides top-level `--format json` (also through `launch`).
+        let cli = Cli::try_parse_from(["ostt", "--format", "json", "record", "--format", "text"])
+            .expect("parse cli");
+        assert!(!cli_uses_json(&cli));
+
+        let cli = Cli::try_parse_from([
+            "ostt", "--format", "json", "launch", "record", "--format", "text",
+        ])
+        .expect("parse cli");
+        assert!(!cli_uses_json(&cli));
+
+        // `process list --format json` uses JSON, while `process 1 clean --format json` does not.
+        let cli = Cli::try_parse_from(["ostt", "process", "list", "--format", "json"])
+            .expect("parse cli");
+        assert!(cli_uses_json(&cli));
+
+        let cli = Cli::try_parse_from(["ostt", "process", "1", "clean", "--format", "json"])
+            .expect("parse cli");
+        assert!(!cli_uses_json(&cli));
     }
 }

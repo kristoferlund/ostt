@@ -98,9 +98,10 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
 
 pub(crate) fn reject_picker_for_json(json: bool, process: Option<&str>) -> anyhow::Result<()> {
     if json && process == Some("") {
-        anyhow::bail!(
-            "Cannot combine --format json with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'."
-        );
+        return Err(crate::error::InvalidArguments::usage(
+            "Cannot combine --format json with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
+        )
+        .into());
     }
     Ok(())
 }

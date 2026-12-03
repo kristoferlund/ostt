@@ -1171,10 +1171,10 @@ pub fn save_config(config: &OsttConfig) -> anyhow::Result<()> {
 pub fn validate_model_id(provider_id: &str, model_id: &str) -> anyhow::Result<()> {
     if matches!(provider_id, "command" | "http") {
         if !crate::transcription::local_models::is_safe_model_id(model_id) {
-            anyhow::bail!(
-                "External profile id '{}' must contain only lowercase letters, digits, '.', '_' or '-'.",
-                model_id
-            );
+            return Err(crate::error::InvalidArguments::new(format!(
+                "External profile id '{model_id}' must contain only lowercase letters, digits, '.', '_' or '-'."
+            ))
+            .into());
         }
         return Ok(());
     }
@@ -1182,20 +1182,19 @@ pub fn validate_model_id(provider_id: &str, model_id: &str) -> anyhow::Result<()
     if !crate::transcription::TranscriptionProvider::is_local_id(provider_id)
         && model::find_model(provider_id, model_id).is_none()
     {
-        anyhow::bail!(
-            "Unknown model '{}' for provider '{}'. Please run 'ostt model' to select a supported model.",
-            model_id,
-            provider_id
-        );
+        return Err(crate::error::ModelNotFound(format!(
+            "Unknown model '{model_id}' for provider '{provider_id}'. Please run 'ostt model' to select a supported model."
+        ))
+        .into());
     }
 
     if crate::transcription::TranscriptionProvider::is_local_id(provider_id)
         && !crate::transcription::local_models::is_safe_model_id(model_id)
     {
-        anyhow::bail!(
-            "Local model id '{}' must contain only lowercase letters, digits, '.', '_' or '-'.",
-            model_id
-        );
+        return Err(crate::error::InvalidArguments::new(format!(
+            "Local model id '{model_id}' must contain only lowercase letters, digits, '.', '_' or '-'."
+        ))
+        .into());
     }
 
     Ok(())

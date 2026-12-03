@@ -13,24 +13,33 @@ pub struct SelectedModel {
 
 pub fn parse_provider_model(value: &str) -> anyhow::Result<SelectedModel> {
     let (provider_id, model_id) = value.split_once('/').ok_or_else(|| {
-        anyhow::anyhow!("Expected model in PROVIDER/MODEL format, for example deepgram/nova-3")
+        crate::error::InvalidArguments::new(
+            "Expected model in PROVIDER/MODEL format, for example deepgram/nova-3",
+        )
     })?;
 
     if provider_id.trim().is_empty() || model_id.trim().is_empty() {
-        anyhow::bail!("Expected model in PROVIDER/MODEL format, for example deepgram/nova-3");
+        return Err(crate::error::InvalidArguments::new(
+            "Expected model in PROVIDER/MODEL format, for example deepgram/nova-3",
+        )
+        .into());
     }
 
     if provider_id == "local" {
-        anyhow::bail!("Provider 'local' is no longer supported. Use 'whisper/{model_id}'.");
+        return Err(crate::error::InvalidArguments::new(format!(
+            "Provider 'local' is no longer supported. Use 'whisper/{model_id}'."
+        ))
+        .into());
     }
 
     let provider = TranscriptionProvider::from_id(provider_id);
     if provider.is_none() {
-        anyhow::bail!(
+        return Err(crate::error::ModelNotFound(format!(
             "Unknown provider '{}'. Supported providers: {}.",
             provider_id,
             TranscriptionProvider::supported_ids().join(", ")
-        );
+        ))
+        .into());
     }
 
     if !provider
@@ -40,11 +49,12 @@ pub fn parse_provider_model(value: &str) -> anyhow::Result<SelectedModel> {
         && provider != Some(TranscriptionProvider::Http)
         && find_model(provider_id, model_id).is_none()
     {
-        anyhow::bail!(
+        return Err(crate::error::ModelNotFound(format!(
             "Unknown model '{}' for provider '{}'. Please run 'ostt model' to select a supported model.",
             model_id,
             provider_id
-        );
+        ))
+        .into());
     }
 
     Ok(SelectedModel {

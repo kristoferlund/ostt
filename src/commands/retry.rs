@@ -43,7 +43,14 @@ pub async fn handle_retry(
 
     // Get recording by index (1-indexed, where 1 is most recent)
     let index = recording_index.unwrap_or(1);
-    if index < 1 || index > all_recordings.len() {
+    if index < 1 {
+        return Err(crate::error::InvalidArguments::new(format!(
+            "Recording index out of range. Available recordings: 1-{}",
+            all_recordings.len()
+        ))
+        .into());
+    }
+    if index > all_recordings.len() {
         return Err(anyhow::anyhow!(
             "Recording index out of range. Available recordings: 1-{}",
             all_recordings.len()
@@ -53,10 +60,7 @@ pub async fn handle_retry(
     let audio_path = &all_recordings[index - 1];
 
     if !audio_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Audio file not found: {}",
-            audio_path.display()
-        ));
+        return Err(crate::error::AudioFileNotFound(audio_path.clone()).into());
     }
 
     tracing::info!("Retrying transcription for recording #{}", index);
@@ -108,7 +112,7 @@ pub async fn handle_retry(
         }
         Err(e) => {
             tracing::error!("Retry transcription failed: {e}");
-            Err(anyhow::anyhow!("Transcription failed: {e}"))
+            Err(crate::error::ProviderError(e).into())
         }
     }
 }
