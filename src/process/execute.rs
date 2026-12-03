@@ -119,6 +119,44 @@ pub struct ProcessingFailed(#[source] pub anyhow::Error);
 /// Exit status for [`ProcessingFailed`].
 pub const PROCESSING_FAILED_EXIT: u8 = 3;
 
+/// Outcome of running (or skipping) a requested processing action.
+#[derive(Debug)]
+pub enum ProcessOutcome {
+    /// No processing action ran (none requested, transcription was empty, or cancelled).
+    NotRun,
+    /// The action ran and produced transformed text.
+    Succeeded {
+        action: String,
+        text: String,
+        duration_ms: u64,
+    },
+    /// The action ran and failed; callers still deliver the unprocessed text
+    /// and then return [`ProcessingFailed`].
+    Failed {
+        action: String,
+        error: anyhow::Error,
+        duration_ms: u64,
+    },
+}
+
+impl ProcessOutcome {
+    /// Returns the text to deliver: processed on success, otherwise `unprocessed`.
+    pub fn delivered_text<'a>(&'a self, unprocessed: &'a str) -> &'a str {
+        match self {
+            Self::Succeeded { text, .. } => text,
+            Self::NotRun | Self::Failed { .. } => unprocessed,
+        }
+    }
+
+    /// Returns [`ProcessingFailed`] if the action failed, or `Ok(())` otherwise.
+    pub fn into_result(self) -> anyhow::Result<()> {
+        match self {
+            Self::Failed { error, .. } => Err(ProcessingFailed(error).into()),
+            Self::NotRun | Self::Succeeded { .. } => Ok(()),
+        }
+    }
+}
+
 /// Writes the processed text with `write`, or the unprocessed text if
 /// processing failed, in which case it returns [`ProcessingFailed`].
 pub fn output_processed(
@@ -130,29 +168,40 @@ pub fn output_processed(
     processed.map(drop).map_err(|e| ProcessingFailed(e).into())
 }
 
-pub async fn apply_requested_action(
+/// Runs the requested processing action (if any) and returns its structured
+/// outcome, including timing and error details.
+pub async fn run_requested_action(
     process_config: &ProcessConfig,
     transcription: &str,
     keywords: &[String],
     process_arg: Option<&str>,
     attachment: Option<&Path>,
-) -> anyhow::Result<String> {
+) -> ProcessOutcome {
     if process_arg.is_some() && transcription.trim().is_empty() {
         // As in the record flow: nothing to process, so the text is output as is.
         tracing::info!("Transcription is empty; skipping processing");
-        return Ok(transcription.to_string());
+        return ProcessOutcome::NotRun;
     }
 
-    let Some(action) = select_requested_action(process_config, process_arg, |actions| {
+    let action = match select_requested_action(process_config, process_arg, |actions| {
         match super::process_view::show_action_picker(actions)? {
             super::process_view::PickerResult::Selected(action_id) => Ok(Some(action_id)),
             super::process_view::PickerResult::Cancelled => Ok(None),
         }
-    })?
-    else {
-        return Ok(transcription.to_string());
+    }) {
+        Ok(Some(action)) => action,
+        Ok(None) => return ProcessOutcome::NotRun,
+        Err(error) => {
+            return ProcessOutcome::Failed {
+                action: process_arg.unwrap_or_default().to_string(),
+                error,
+                duration_ms: 0,
+            };
+        }
     };
 
+    let action_id = action.id.clone();
+    let started = std::time::Instant::now();
     if process_arg == Some("") {
         return match execute_action_with_animation(
             &process_config.agents,
@@ -161,14 +210,23 @@ pub async fn apply_requested_action(
             keywords,
             attachment,
         )
-        .await?
+        .await
         {
-            Some(result) => Ok(result),
-            None => Ok(transcription.to_string()),
+            Ok(Some(text)) => ProcessOutcome::Succeeded {
+                action: action_id,
+                text,
+                duration_ms: crate::commands::output::elapsed_ms(started),
+            },
+            Ok(None) => ProcessOutcome::NotRun,
+            Err(error) => ProcessOutcome::Failed {
+                action: action_id,
+                error,
+                duration_ms: crate::commands::output::elapsed_ms(started),
+            },
         };
     }
 
-    execute_action(
+    match execute_action(
         &process_config.agents,
         &action,
         transcription,
@@ -176,6 +234,40 @@ pub async fn apply_requested_action(
         attachment,
     )
     .await
+    {
+        Ok(text) => ProcessOutcome::Succeeded {
+            action: action_id,
+            text,
+            duration_ms: crate::commands::output::elapsed_ms(started),
+        },
+        Err(error) => ProcessOutcome::Failed {
+            action: action_id,
+            error,
+            duration_ms: crate::commands::output::elapsed_ms(started),
+        },
+    }
+}
+
+pub async fn apply_requested_action(
+    process_config: &ProcessConfig,
+    transcription: &str,
+    keywords: &[String],
+    process_arg: Option<&str>,
+    attachment: Option<&Path>,
+) -> anyhow::Result<String> {
+    match run_requested_action(
+        process_config,
+        transcription,
+        keywords,
+        process_arg,
+        attachment,
+    )
+    .await
+    {
+        ProcessOutcome::NotRun => Ok(transcription.to_string()),
+        ProcessOutcome::Succeeded { text, .. } => Ok(text),
+        ProcessOutcome::Failed { error, .. } => Err(error),
+    }
 }
 
 /// Fails for a named action that does not exist, so a mistyped `--process`
@@ -442,5 +534,48 @@ mod tests {
         };
         let result = apply_requested_action(&config, "  \n", &[], Some("test"), None).await;
         assert_eq!(result.unwrap(), "  \n");
+    }
+
+    #[tokio::test]
+    async fn run_requested_action_reports_not_run_succeeded_and_failed_outcomes() {
+        let config = ProcessConfig {
+            actions: vec![
+                bash_action("tr '[:lower:]' '[:upper:]'"),
+                ProcessAction {
+                    id: "fail".to_string(),
+                    name: "Fail".to_string(),
+                    description: None,
+                    details: ActionDetails::Bash {
+                        command: "echo broke >&2; exit 1".to_string(),
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            run_requested_action(&config, "hello", &[], None, None).await,
+            ProcessOutcome::NotRun
+        ));
+        assert!(matches!(
+            run_requested_action(&config, "  \t\n", &[], Some("test"), None).await,
+            ProcessOutcome::NotRun
+        ));
+
+        match run_requested_action(&config, "hello", &[], Some("test"), None).await {
+            ProcessOutcome::Succeeded { action, text, .. } => {
+                assert_eq!(action, "test");
+                assert_eq!(text, "HELLO");
+            }
+            other => panic!("expected Succeeded, got {other:?}"),
+        }
+
+        match run_requested_action(&config, "hello", &[], Some("fail"), None).await {
+            ProcessOutcome::Failed { action, error, .. } => {
+                assert_eq!(action, "fail");
+                assert!(error.to_string().contains("broke"), "{error}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

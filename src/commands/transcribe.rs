@@ -33,8 +33,10 @@ pub async fn handle_transcribe(
         attachment,
         model_override,
         param_overrides,
+        json,
     } = options;
 
+    output::reject_picker_for_json(json, process.as_deref())?;
     process::check_requested_action(&config_data.process, process.as_deref())?;
     // Validate the input file exists
     if !file.exists() {
@@ -47,26 +49,36 @@ pub async fn handle_transcribe(
 
     // Transcribe
     tracing::debug!("Starting transcription...");
+    let transcription_started = std::time::Instant::now();
     let text = transcription::transcribe(&context.config, &file)
         .await
         .map_err(|e| {
             tracing::error!("Transcription failed: {e}");
             anyhow::anyhow!("Transcription failed: {e}")
         })?;
+    let transcription_ms = output::elapsed_ms(transcription_started);
 
-    let transcription_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
-    tracing::debug!("Transcription completed: {}", transcription_text);
+    let raw_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
+    tracing::debug!("Transcription completed: {}", raw_text);
 
-    history::save_transcription(&transcription_text)?;
-    let processed = process::apply_requested_action(
+    let history_id = history::save_transcription(&raw_text)?;
+    let outcome = process::run_requested_action(
         &config_data.process,
-        &transcription_text,
+        &raw_text,
         &context.keywords,
         process.as_deref(),
         attachment,
     )
     .await;
-    process::output_processed(processed, &transcription_text, |text| {
+    let result = output::TranscriptionResult::new(
+        &context.selected_model,
+        raw_text,
+        history_id,
+        transcription_ms,
+        &outcome,
+    );
+    let has_explicit_target = output_file.is_some() || clipboard || paste;
+    output::deliver_transcription_result(result, outcome, json, has_explicit_target, |text| {
         output::write_text(
             text,
             output_file,
@@ -87,4 +99,5 @@ pub struct TranscribeOptions<'a> {
     pub attachment: Option<&'a std::path::Path>,
     pub model_override: Option<config::SelectedModel>,
     pub param_overrides: &'a [String],
+    pub json: bool,
 }

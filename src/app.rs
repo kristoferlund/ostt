@@ -95,12 +95,35 @@ struct Cli {
     #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
     model: Option<String>,
 
+    /// Output format (record default command, defaults to text)
+    #[arg(long, value_enum)]
+    format: Option<OutputFormat>,
+
     /// Override a transcription param for this run, as key=value
     #[arg(long = "param", value_name = "KEY=VALUE", global = true)]
     params: Vec<String>,
 
     #[command(subcommand)]
     command: Option<Commands>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+impl OutputFormat {
+    fn is_json(self) -> bool {
+        matches!(self, Self::Json)
+    }
+
+    fn as_arg(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -148,6 +171,10 @@ enum Commands {
         /// Override transcription model for this run
         #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
         model: Option<String>,
+
+        /// Output format (defaults to text)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
     },
 
     /// Retry transcription of a previous recording
@@ -184,6 +211,10 @@ enum Commands {
         /// Override transcription model for this run
         #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
         model: Option<String>,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Transcribe a pre-recorded audio file
@@ -227,6 +258,10 @@ enum Commands {
         /// Override transcription model for this run
         #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
         model: Option<String>,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 
     /// Replay a previous recording using system audio player
@@ -630,6 +665,114 @@ fn check_top_level_attach(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reconstructs the argument list forwarded to the spawned `ostt` instance by
+/// `ostt launch`. Top-level flags are consumed by clap before reaching `Launch`'s
+/// `args`, so they are re-injected here.
+fn build_launch_args(cli: &Cli, args: &[String]) -> Vec<String> {
+    let mut full_args = Vec::with_capacity(args.len() + 8);
+    for param in &cli.params {
+        full_args.push("--param".to_string());
+        full_args.push(param.clone());
+    }
+    if let Some(format) = cli.format {
+        full_args.push("--format".to_string());
+        full_args.push(format.as_arg().to_string());
+    }
+    if let Some(ref model) = cli.model {
+        full_args.push("-m".to_string());
+        full_args.push(model.clone());
+    }
+    if let Some(ref out) = cli.output {
+        full_args.push("-o".to_string());
+        full_args.push(out.clone());
+    }
+    if cli.paste {
+        full_args.push("--paste".to_string());
+    }
+    if cli.clipboard {
+        full_args.push("-c".to_string());
+    }
+    if let Some(ref attach) = cli.attach {
+        full_args.push("--attach".to_string());
+        full_args.push(attach.to_string_lossy().into_owned());
+    }
+    if let Some(ref process) = cli.process {
+        if process.is_empty() {
+            // Use `--process=` instead of bare `-p` so a following subcommand
+            // (e.g. `record`) is not consumed as an action ID.
+            full_args.push("--process=".to_string());
+        } else {
+            full_args.push("-p".to_string());
+            full_args.push(process.clone());
+        }
+    }
+    full_args.extend(args.iter().cloned());
+    full_args
+}
+
+/// Validates CLI argument combinations that clap attributes cannot express
+/// directly, returning a clap error (exit code 2) on conflict.
+fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
+    validate_cli_inner(cli, true)
+}
+
+fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Error> {
+    if cli.format.is_some()
+        && !matches!(
+            cli.command,
+            None | Some(Commands::Record { .. } | Commands::Launch { .. })
+        )
+    {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "Put --format after the subcommand.",
+        ));
+    }
+
+    if let Some(Commands::Launch { args }) = &cli.command {
+        if validate_launch {
+            let full_args = build_launch_args(cli, args);
+            match Cli::try_parse_from(
+                std::iter::once("ostt").chain(full_args.iter().map(String::as_str)),
+            ) {
+                Ok(launched) => return validate_cli_inner(&launched, false),
+                Err(err) if err.exit_code() != 0 => return Err(err),
+                Err(_) => return Ok(()),
+            }
+        }
+        return Ok(());
+    }
+
+    let (format, process) = match &cli.command {
+        None => (
+            cli.format.unwrap_or(OutputFormat::Text),
+            cli.process.as_deref(),
+        ),
+        Some(Commands::Record {
+            format, process, ..
+        }) => (
+            (*format).or(cli.format).unwrap_or(OutputFormat::Text),
+            process.as_deref().or(cli.process.as_deref()),
+        ),
+        Some(Commands::Retry {
+            format, process, ..
+        })
+        | Some(Commands::Transcribe {
+            format, process, ..
+        }) => (*format, process.as_deref()),
+        _ => (OutputFormat::Text, None),
+    };
+
+    if format.is_json() && process == Some("") {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "Cannot combine --format json with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
+        ));
+    }
+
+    Ok(())
+}
+
 fn resolve_process_args(
     index_or_action: Option<String>,
     action: Option<String>,
@@ -692,6 +835,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
     }
 
     let cli = Cli::parse();
+    if let Err(err) = validate_cli(&cli) {
+        err.exit();
+    }
     check_top_level_attach(&cli)?;
 
     // Generate or install shell completions before setting umask(0o077):
@@ -787,7 +933,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             // Default command is record
             // Merge top-level options with explicit record command options
             // If both are specified, the explicit record command options take precedence
-            let (clipboard, paste, output, process, attach, model) = match cli.command {
+            let (clipboard, paste, output, process, attach, model, format) = match cli.command {
                 Some(Commands::Record {
                     clipboard,
                     paste,
@@ -795,6 +941,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     process,
                     attach,
                     model,
+                    format,
                 }) => (
                     clipboard || cli.clipboard,
                     paste || cli.paste,
@@ -802,6 +949,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     process.or(cli.process),
                     attach.or(cli.attach),
                     model.or(cli.model),
+                    format.or(cli.format).unwrap_or(OutputFormat::Text),
                 ),
                 None => (
                     cli.clipboard,
@@ -810,6 +958,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     cli.process,
                     cli.attach,
                     cli.model,
+                    cli.format.unwrap_or(OutputFormat::Text),
                 ),
                 _ => unreachable!(),
             };
@@ -828,6 +977,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     attachment: attach.as_deref(),
                     model_override,
                     param_overrides: &cli.params,
+                    json: format.is_json(),
                 },
             )
             .await?;
@@ -840,6 +990,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             process,
             attach,
             model,
+            format,
         }) => {
             ensure_single_output_mode(clipboard, paste, output.as_ref())?;
             let model_override = model
@@ -858,6 +1009,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     attachment: attach.as_deref(),
                     model_override,
                     param_overrides: &cli.params,
+                    json: format.is_json(),
                 },
             )
             .await?;
@@ -870,6 +1022,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             process,
             attach,
             model,
+            format,
         }) => {
             ensure_single_output_mode(clipboard, paste, output.as_ref())?;
             let model_override = model
@@ -888,6 +1041,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     attachment: attach.as_deref(),
                     model_override,
                     param_overrides: &cli.params,
+                    json: format.is_json(),
                 },
             )
             .await?;
@@ -1007,40 +1161,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
             )
             .await?;
         }
-        Some(Commands::Launch { args }) => {
+        Some(Commands::Launch { ref args }) => {
             ensure_single_output_mode(cli.clipboard, cli.paste, cli.output.as_ref())?;
-            // Reconstruct the full ostt args list. Top-level flags are
-            // consumed by clap before they reach the Launch args vec, so we
-            // re-inject them here so they get passed to the spawned ostt instance.
-            let mut full_args = args;
-            if let Some(process) = cli.process {
-                if !process.is_empty() {
-                    full_args.insert(0, process);
-                }
-                full_args.insert(0, "-p".to_string());
-            }
-            if let Some(ref attach) = cli.attach {
-                full_args.insert(0, attach.to_string_lossy().into_owned());
-                full_args.insert(0, "--attach".to_string());
-            }
-            if cli.clipboard {
-                full_args.insert(0, "-c".to_string());
-            }
-            if cli.paste {
-                full_args.insert(0, "--paste".to_string());
-            }
-            if let Some(ref out) = cli.output {
-                full_args.insert(0, out.clone());
-                full_args.insert(0, "-o".to_string());
-            }
-            if let Some(ref model) = cli.model {
-                full_args.insert(0, model.clone());
-                full_args.insert(0, "-m".to_string());
-            }
-            for param in cli.params.iter().rev() {
-                full_args.insert(0, param.clone());
-                full_args.insert(0, "--param".to_string());
-            }
+            let full_args = build_launch_args(&cli, args);
             commands::handle_launch(&config_data, full_args).await?;
         }
         Some(Commands::Daemon { command }) => match command {
@@ -1575,5 +1698,117 @@ mod tests {
         let relative = image.strip_prefix(&cwd).unwrap();
         assert!(relative.is_relative());
         assert_eq!(parse_attachment(relative.to_str().unwrap()).unwrap(), image);
+    }
+
+    #[test]
+    fn cli_accepts_output_format_for_record_retry_and_transcribe() {
+        let cli = Cli::try_parse_from(["ostt", "--format", "json"]).expect("parse cli");
+        assert_eq!(cli.format, Some(OutputFormat::Json));
+        assert!(validate_cli(&cli).is_ok());
+
+        let cli = Cli::try_parse_from(["ostt", "record", "--format", "json"]).expect("parse cli");
+        match &cli.command {
+            Some(Commands::Record { format, .. }) => assert_eq!(*format, Some(OutputFormat::Json)),
+            _ => panic!("expected record command"),
+        }
+        assert!(validate_cli(&cli).is_ok());
+
+        let cli = Cli::try_parse_from(["ostt", "--format", "json", "record"]).expect("parse cli");
+        assert_eq!(cli.format, Some(OutputFormat::Json));
+        assert!(validate_cli(&cli).is_ok());
+
+        let cli = Cli::try_parse_from(["ostt", "retry", "--format", "json"]).expect("parse cli");
+        match &cli.command {
+            Some(Commands::Retry { format, .. }) => assert_eq!(*format, OutputFormat::Json),
+            _ => panic!("expected retry command"),
+        }
+        assert!(validate_cli(&cli).is_ok());
+
+        let cli = Cli::try_parse_from(["ostt", "transcribe", "a.wav", "--format", "json"])
+            .expect("parse cli");
+        match &cli.command {
+            Some(Commands::Transcribe { format, .. }) => assert_eq!(*format, OutputFormat::Json),
+            _ => panic!("expected transcribe command"),
+        }
+        assert!(validate_cli(&cli).is_ok());
+
+        // Named action with --format json is valid in either flag order.
+        for args in [
+            vec![
+                "ostt",
+                "transcribe",
+                "a.wav",
+                "-p",
+                "clean",
+                "--format",
+                "json",
+            ],
+            vec![
+                "ostt",
+                "transcribe",
+                "a.wav",
+                "--format",
+                "json",
+                "-p",
+                "clean",
+            ],
+            vec!["ostt", "retry", "-p", "clean", "--format", "json"],
+            vec!["ostt", "record", "-p", "clean", "--format", "json"],
+            vec!["ostt", "-p", "clean", "--format", "json"],
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("parse cli");
+            assert!(validate_cli(&cli).is_ok(), "args should be valid: {args:?}");
+        }
+    }
+
+    #[test]
+    fn cli_rejects_action_picker_combined_with_json_format_as_usage_error() {
+        for args in [
+            vec!["ostt", "transcribe", "a.wav", "-p", "--format", "json"],
+            vec!["ostt", "transcribe", "a.wav", "--format", "json", "-p"],
+            vec!["ostt", "retry", "-p", "--format", "json"],
+            vec!["ostt", "retry", "--format", "json", "-p"],
+            vec!["ostt", "record", "-p", "--format", "json"],
+            vec!["ostt", "record", "--format", "json", "-p"],
+            vec!["ostt", "-p", "--format", "json"],
+            vec!["ostt", "--format", "json", "-p"],
+            vec!["ostt", "--format", "json", "record", "-p"],
+            vec!["ostt", "-p", "", "record", "--format", "json"],
+            vec!["ostt", "-p", "--format", "json", "launch"],
+            vec!["ostt", "--format", "json", "launch", "-p"],
+            vec!["ostt", "launch", "-p", "--format", "json"],
+            vec!["ostt", "launch", "--format", "json", "-p"],
+            vec!["ostt", "launch", "--", "-p", "--format", "json"],
+            vec!["ostt", "-p", "", "launch", "--format", "json"],
+            vec!["ostt", "--format", "json", "launch", "transcribe", "a.wav"],
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("parse cli");
+            let err = validate_cli(&cli).expect_err(&format!("expected conflict for {args:?}"));
+            assert_eq!(err.exit_code(), 2, "expected exit code 2 for {args:?}");
+        }
+
+        // Explicit `record --format text` overrides top-level `--format json`, so `-p` is allowed.
+        let cli = Cli::try_parse_from([
+            "ostt", "--format", "json", "record", "--format", "text", "-p",
+        ])
+        .expect("parse cli");
+        assert!(validate_cli(&cli).is_ok());
+
+        // `ostt -p "" launch record` must forward `--process=` so `record` is not consumed as an action ID.
+        let cli = Cli::try_parse_from(["ostt", "-p", "", "launch", "record"]).expect("parse cli");
+        assert!(validate_cli(&cli).is_ok());
+        let Some(Commands::Launch { ref args }) = cli.command else {
+            panic!("expected launch");
+        };
+        assert_eq!(build_launch_args(&cli, args), ["--process=", "record"]);
+    }
+
+    #[test]
+    fn cli_rejects_top_level_format_before_non_record_subcommands() {
+        let cli = Cli::try_parse_from(["ostt", "--format", "json", "transcribe", "a.wav"])
+            .expect("parse cli");
+        let err = validate_cli(&cli).expect_err("expected conflict");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("--format"), "{err}");
     }
 }
