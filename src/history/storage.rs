@@ -103,7 +103,7 @@ impl HistoryManager {
         Ok(self.connection.insert(connection))
     }
 
-    /// Saves a new transcription to the history database.
+    /// Saves a new transcription to the history database and returns its row ID.
     ///
     /// # Arguments
     /// * `text` - The transcribed text to save
@@ -111,7 +111,7 @@ impl HistoryManager {
     /// # Errors
     /// - If database connection fails
     /// - If insertion fails
-    pub fn save_transcription(&mut self, text: &str) -> Result<()> {
+    pub fn save_transcription(&mut self, text: &str) -> Result<i64> {
         let connection = self.get_connection()?;
         let now = Local::now();
         let timestamp = now.to_rfc3339();
@@ -120,9 +120,10 @@ impl HistoryManager {
             "INSERT INTO transcriptions (text, created_at) VALUES (?1, ?2)",
             params![text, timestamp],
         )?;
+        let id = connection.last_insert_rowid();
 
-        tracing::debug!("Transcription saved to history");
-        Ok(())
+        tracing::debug!("Transcription saved to history (id={id})");
+        Ok(id)
     }
 
     /// Retrieves all transcriptions ordered by most recent first.
@@ -332,5 +333,26 @@ mod tests {
         let second = history.get_transcription_by_index(2).unwrap().unwrap();
         assert_eq!(second.text, "first before dst");
         assert!(history.get_transcription_by_index(3).unwrap().is_none());
+    }
+
+    #[test]
+    fn save_transcription_returns_inserted_row_id() {
+        let home = tempfile::tempdir().unwrap();
+        let data = home.path().join("ostt");
+        let mut history = HistoryManager::new(&data).unwrap();
+
+        let first_id = history.save_transcription("first words").unwrap();
+        let second_id = history.save_transcription("second words").unwrap();
+
+        assert!(first_id > 0);
+        assert!(second_id > first_id);
+        assert_eq!(
+            history.get_transcription(first_id).unwrap().unwrap().text,
+            "first words"
+        );
+        assert_eq!(
+            history.get_transcription(second_id).unwrap().unwrap().text,
+            "second words"
+        );
     }
 }

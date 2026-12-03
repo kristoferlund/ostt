@@ -9,10 +9,13 @@ pub mod storage;
 
 pub use storage::{HistoryManager, TranscriptionEntry};
 
-pub(crate) fn save_transcription(text: &str) -> anyhow::Result<()> {
+pub(crate) fn save_transcription(text: &str) -> anyhow::Result<Option<i64>> {
     let mut history_manager = HistoryManager::new(&crate::app_dirs::data_dir())?;
-    if let Err(err) = history_manager.save_transcription(text) {
-        tracing::warn!("Failed to save transcription to history: {}", err);
+    match history_manager.save_transcription(text) {
+        Ok(id) => Ok(Some(id)),
+        Err(err) => {
+            tracing::warn!("Failed to save transcription to history: {}", err);
+            Ok(None)
+        }
     }
-    Ok(())
 }

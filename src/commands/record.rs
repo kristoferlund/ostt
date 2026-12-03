@@ -31,7 +31,9 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
         attachment,
         model_override,
         param_overrides,
+        json,
     } = options;
+    super::output::reject_picker_for_json(json, process.as_deref())?;
     tracing::info!("=== ostt Audio Recorder Started ===");
     tracing::info!(
         "Configuration loaded: device={}, peak_threshold={}%, reference_level={}",
@@ -46,14 +48,14 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     process::check_requested_action(&config.process, process.as_deref())
         .and_then(|()| run_record_preflight(config, model_override.clone(), param_overrides))
         .context("record preflight failed")
-        .map_err(|err| show_recording_error(&mut tui, "Setup Error", err))?;
+        .map_err(|err| show_recording_error(&mut tui, "Setup Error", err, json))?;
     let term = Arc::new(AtomicBool::new(false));
 
     let mut audio_recorder = AudioRecorder::new(config);
     audio_recorder
         .start_recording()
         .context("failed to start audio recording")
-        .map_err(|err| show_audio_startup_error(&mut tui, err))?;
+        .map_err(|err| show_audio_startup_error(&mut tui, err, json))?;
     let actual_sample_rate = audio_recorder.sample_rate();
     tui.set_sample_rate(actual_sample_rate);
 
@@ -63,7 +65,7 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
 
     // Cancel means discard the in-memory samples; only a transcribe action persists audio.
     if !run_recording_loop(&mut tui, &mut audio_recorder, actual_sample_rate, &term)
-        .map_err(|err| show_recording_error(&mut tui, "Recording Error", err))?
+        .map_err(|err| show_recording_error(&mut tui, "Recording Error", err, json))?
     {
         return finish_recording_without_output(&mut tui);
     }
@@ -76,7 +78,7 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     let output_format = resolve_recording_output_format(config, model_override.as_ref());
     let Some(filepath) = storage::save_recording(&mut audio_recorder, &output_format)
         .context("failed to save recording")
-        .map_err(|err| show_recording_error(&mut tui, "Recording Error", err))?
+        .map_err(|err| show_recording_error(&mut tui, "Recording Error", err, json))?
     else {
         return finish_recording_without_output(&mut tui);
     };
@@ -87,11 +89,11 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     let transcription_context =
         crate::transcription::build_context(config, model_override, param_overrides)
             .context("failed to build transcription context")
-            .map_err(|err| show_recording_error(&mut tui, "Transcription Error", err))?;
+            .map_err(|err| show_recording_error(&mut tui, "Transcription Error", err, json))?;
     let model_id = transcription_context.selected_model.model_id.clone();
     let filepath_str = filepath.to_string_lossy().to_string();
 
-    let maybe_transcribed_text = match transcribe_recording_with_animation(
+    let (raw_text, history_id, transcription_ms) = match transcribe_recording_with_animation(
         &mut tui,
         transcription_context.config,
         &model_id,
@@ -99,79 +101,64 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
     )
     .await
     {
-        Ok(text) => {
-            let text = crate::text::apply_replace(text.trim(), &config.text.replace)?;
-            history::save_transcription(&text).context("failed to save transcription history")?;
-            Some(text)
+        Ok((text, transcription_ms)) => {
+            let raw_text = crate::text::apply_replace(text.trim(), &config.text.replace)?;
+            let history_id = history::save_transcription(&raw_text)?;
+            (raw_text, history_id, transcription_ms)
         }
         Err(e) => {
-            tracing::warn!("Transcription failed: {}", e);
-            let message = format_recording_error(&e);
-            if let Err(display_err) = tui.show_error("Transcription Error", &message) {
-                tracing::warn!("Failed to show transcription error in TUI: {display_err}");
-            }
-            None
-        }
-    };
-
-    // A transcription failure is non-fatal for record mode; it still leaves the audio in history.
-    let output_text = match maybe_transcribed_text {
-        Some(transcribed_text) if process.is_some() && !transcribed_text.trim().is_empty() => {
-            let Some(action) =
-                process::select_requested_action(&config.process, process.as_deref(), |actions| {
-                    pick_action_id_with_recording_tui(&mut tui, actions)
-                })
-                .context("failed to select process action")
-                .map_err(|err| show_recording_error(&mut tui, "Processing Error", err))?
-            else {
-                return finish_recording_with_output(
-                    &mut tui,
-                    &transcribed_text,
-                    output_file,
-                    clipboard,
-                    paste,
-                    &config.output.paste,
-                );
-            };
-
-            let processed = run_process_action_with_animation(
+            return handle_transcription_failure(
                 &mut tui,
-                &config.process,
-                action,
-                &transcribed_text,
-                attachment,
-            )
-            .await
-            .map_err(|err| show_recording_error(&mut tui, "Processing Error", err));
-            return process::output_processed(processed, &transcribed_text, |text| {
-                finish_recording_with_output(
-                    &mut tui,
-                    text,
-                    output_file,
-                    clipboard,
-                    paste,
-                    &config.output.paste,
-                )
-            });
+                json,
+                e,
+                |tui, message| show_recording_message(tui, "Transcription Error", message),
+                finish_recording_without_output,
+            );
         }
-        Some(transcribed_text) => Some(transcribed_text),
-        None => None,
     };
 
-    match output_text {
-        Some(output_text) => finish_recording_with_output(
-            &mut tui,
-            &output_text,
-            output_file,
-            clipboard,
-            paste,
-            &config.output.paste,
-        ),
-        None => {
-            finish_recording_without_output(&mut tui)?;
-            Ok(())
+    let outcome = if process.is_some() && !raw_text.trim().is_empty() {
+        match process::select_requested_action(&config.process, process.as_deref(), |actions| {
+            pick_action_id_with_recording_tui(&mut tui, actions)
+        })
+        .context("failed to select process action")
+        .map_err(|err| show_recording_error(&mut tui, "Processing Error", err, json))?
+        {
+            Some(action) => {
+                run_process_action_with_animation(
+                    &mut tui,
+                    &config.process,
+                    action,
+                    &raw_text,
+                    attachment,
+                    json,
+                )
+                .await
+            }
+            None => process::ProcessOutcome::NotRun,
         }
-    }
+    } else {
+        process::ProcessOutcome::NotRun
+    };
+
+    let result = super::output::TranscriptionResult::new(
+        &transcription_context.selected_model,
+        raw_text,
+        history_id,
+        transcription_ms,
+        &outcome,
+    );
+
+    finish_recording_with_result(
+        &mut tui,
+        result,
+        outcome,
+        json,
+        output_file,
+        clipboard,
+        paste,
+        &config.output.paste,
+    )
 }
 
 pub struct RecordOptions<'a> {
@@ -182,16 +169,47 @@ pub struct RecordOptions<'a> {
     pub attachment: Option<&'a std::path::Path>,
     pub model_override: Option<SelectedModel>,
     pub param_overrides: &'a [String],
+    pub json: bool,
 }
 
 fn show_recording_error(
     tui: &mut RecordingTui,
     title: &str,
     error: anyhow::Error,
+    json: bool,
 ) -> anyhow::Error {
+    if json {
+        if let Err(cleanup_err) = tui.cleanup() {
+            tracing::warn!("Failed to clean up recording UI: {cleanup_err}");
+        }
+        return error;
+    }
     let message = format_recording_error(&error);
     show_recording_message(tui, title, &message);
     error
+}
+
+/// Handles a failed transcription in `record` mode.
+///
+/// In human mode, transcription failure is shown in the TUI and treated as
+/// non-fatal (exit 0) so the saved recording remains in history.
+/// In `--format json` mode, the TUI closes without blocking and an error is
+/// returned (exit 1, empty stdout) so callers do not try to parse empty output.
+fn handle_transcription_failure<T>(
+    tui: &mut T,
+    json: bool,
+    error: anyhow::Error,
+    show_error: impl FnOnce(&mut T, &str),
+    cleanup: impl FnOnce(&mut T) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    tracing::warn!("Transcription failed: {}", error);
+    if json {
+        cleanup(tui)?;
+        return Err(anyhow::anyhow!("Transcription failed: {error}"));
+    }
+    let message = format_recording_error(&error);
+    show_error(tui, &message);
+    cleanup(tui)
 }
 
 fn run_record_preflight(
@@ -242,7 +260,17 @@ where
     Ok(())
 }
 
-fn show_audio_startup_error(tui: &mut RecordingTui, error: anyhow::Error) -> anyhow::Error {
+fn show_audio_startup_error(
+    tui: &mut RecordingTui,
+    error: anyhow::Error,
+    json: bool,
+) -> anyhow::Error {
+    if json {
+        if let Err(cleanup_err) = tui.cleanup() {
+            tracing::warn!("Failed to clean up recording UI: {cleanup_err}");
+        }
+        return error;
+    }
     let message = format_recording_error(&error);
     show_recording_message(tui, "Audio Device Error", &message);
     crate::notifier::notify_error(
@@ -385,21 +413,54 @@ fn finish_recording_without_output(tui: &mut RecordingTui) -> anyhow::Result<()>
     Ok(())
 }
 
-fn finish_recording_with_output(
+#[allow(clippy::too_many_arguments)]
+fn finish_recording_with_result(
     tui: &mut RecordingTui,
-    output_text: &str,
+    result: super::output::TranscriptionResult,
+    outcome: process::ProcessOutcome,
+    json: bool,
     output_file: Option<String>,
     clipboard: bool,
     paste: bool,
     paste_config: &crate::config::PasteConfig,
 ) -> anyhow::Result<()> {
-    tui.cleanup()
-        .map_err(|e| anyhow::anyhow!(e.to_string()))
-        .context("failed to clean up recording UI")?;
+    let has_explicit_target = output_file.is_some() || clipboard || paste;
+    finish_recording_with_handlers(
+        || {
+            tui.cleanup()
+                .map_err(|e| anyhow::anyhow!(e.to_string()))
+                .context("failed to clean up recording UI")
+        },
+        result,
+        outcome,
+        json,
+        has_explicit_target,
+        |text| {
+            write_record_output(text, output_file, clipboard, paste, paste_config)
+                .context("failed to write recording output")
+        },
+        super::output::write_json_stdout,
+    )
+}
 
-    write_record_output(output_text, output_file, clipboard, paste, paste_config)
-        .context("failed to write recording output")?;
-
+fn finish_recording_with_handlers(
+    cleanup: impl FnOnce() -> anyhow::Result<()>,
+    result: super::output::TranscriptionResult,
+    outcome: process::ProcessOutcome,
+    json: bool,
+    has_explicit_target: bool,
+    deliver_text: impl FnOnce(&str) -> anyhow::Result<()>,
+    write_json: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    cleanup()?;
+    super::output::deliver_transcription_result_with_json_writer(
+        result,
+        outcome,
+        json,
+        has_explicit_target,
+        deliver_text,
+        write_json,
+    )?;
     tracing::info!("=== ostt Audio Recorder Exited Successfully ===");
     Ok(())
 }
@@ -510,23 +571,45 @@ async fn run_process_action_with_animation(
     action: ProcessAction,
     text: &str,
     attachment: Option<&std::path::Path>,
-) -> anyhow::Result<String> {
-    let keywords = keywords::load_keywords().context("failed to load keywords")?;
+    json: bool,
+) -> process::ProcessOutcome {
+    let action_id = action.id.clone();
+    let report_error = |tui: &mut RecordingTui, err: anyhow::Error| {
+        if json {
+            err
+        } else {
+            show_recording_error(tui, "Processing Error", err, false)
+        }
+    };
+    let keywords = match keywords::load_keywords().context("failed to load keywords") {
+        Ok(keywords) => keywords,
+        Err(err) => {
+            let err = report_error(tui, err);
+            return process::ProcessOutcome::Failed {
+                action: action_id,
+                error: err,
+                duration_ms: 0,
+            };
+        }
+    };
     let mut animation = TranscriptionAnimation::new(80);
     animation.set_status_label("Processing...");
 
     let task_agents = process_config.agents.clone();
     let task_text = text.to_string();
     let task_attachment = attachment.map(std::path::Path::to_path_buf);
+    let poll_started = std::time::Instant::now();
     let task_handle = tokio::spawn(async move {
-        process::execute_action(
+        let started = std::time::Instant::now();
+        let result = process::execute_action(
             &task_agents,
             &action,
             &task_text,
             &keywords,
             task_attachment.as_deref(),
         )
-        .await
+        .await;
+        (result, super::output::elapsed_ms(started))
     });
 
     loop {
@@ -538,20 +621,50 @@ async fn run_process_action_with_animation(
             break;
         }
 
-        if tui
+        match tui
             .cancel_requested(std::time::Duration::from_millis(50))
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?
+            .map_err(|e| anyhow::anyhow!(e.to_string()))
         {
-            tracing::info!("Processing cancelled by user");
-            task_handle.abort();
-            return Ok(text.to_string());
+            Ok(true) => {
+                tracing::info!("Processing cancelled by user");
+                task_handle.abort();
+                return process::ProcessOutcome::NotRun;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                task_handle.abort();
+                let err = report_error(tui, err);
+                return process::ProcessOutcome::Failed {
+                    action: action_id,
+                    error: err,
+                    duration_ms: super::output::elapsed_ms(poll_started),
+                };
+            }
         }
     }
 
     match task_handle.await {
-        Ok(Ok(result)) => Ok(result),
-        Ok(Err(e)) => Err(e),
-        Err(e) => Err(anyhow::anyhow!("Processing task failed: {e}")),
+        Ok((Ok(text), duration_ms)) => process::ProcessOutcome::Succeeded {
+            action: action_id,
+            text,
+            duration_ms,
+        },
+        Ok((Err(e), duration_ms)) => {
+            let err = report_error(tui, e);
+            process::ProcessOutcome::Failed {
+                action: action_id,
+                error: err,
+                duration_ms,
+            }
+        }
+        Err(e) => {
+            let err = report_error(tui, anyhow::anyhow!("Processing task failed: {e}"));
+            process::ProcessOutcome::Failed {
+                action: action_id,
+                error: err,
+                duration_ms: super::output::elapsed_ms(poll_started),
+            }
+        }
     }
 }
 
@@ -585,7 +698,7 @@ async fn transcribe_recording_with_animation(
     transcription_config: crate::transcription::TranscriptionConfig,
     model_id: &str,
     audio_filename: &str,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, u64)> {
     use crate::transcription;
 
     tracing::debug!(
@@ -599,7 +712,9 @@ async fn transcribe_recording_with_animation(
 
     let filename = audio_filename.to_string();
     let transcription_handle = tokio::spawn(async move {
-        transcription::transcribe(&transcription_config, filename.as_ref()).await
+        let started = std::time::Instant::now();
+        let result = transcription::transcribe(&transcription_config, filename.as_ref()).await;
+        (result, super::output::elapsed_ms(started))
     });
 
     let mut cancelled = false;
@@ -628,14 +743,14 @@ async fn transcribe_recording_with_animation(
     }
 
     match transcription_handle.await {
-        Ok(Ok(text)) => {
+        Ok((Ok(text), duration_ms)) => {
             let trimmed_text = text.trim().to_string();
             tracing::debug!("Transcription completed: {}", trimmed_text);
 
-            // Return the transcription text to be output after TUI cleanup
-            Ok(trimmed_text)
+            // Return the transcription text and timing to be output after TUI cleanup
+            Ok((trimmed_text, duration_ms))
         }
-        Ok(Err(e)) => {
+        Ok((Err(e), _)) => {
             tracing::error!("Transcription failed: {}", e);
             Err(e)
         }
@@ -952,5 +1067,282 @@ mod tests {
 
         assert!(err.contains("ffmpeg is required to save recordings as"));
         assert!(err.contains("ffmpeg not found"));
+    }
+
+    #[test]
+    fn record_json_cleans_up_tui_before_writing_output_and_covers_all_outcomes() {
+        use std::cell::RefCell;
+        use std::io::Write;
+
+        let model = SelectedModel {
+            provider_id: "parakeet".to_string(),
+            model_id: "parakeet-ultra".to_string(),
+        };
+
+        // 1. No action
+        let events = RefCell::new(Vec::new());
+        let mut stdout = Vec::new();
+        let outcome = process::ProcessOutcome::NotRun;
+        let result = super::super::output::TranscriptionResult::new(
+            &model,
+            "raw text".into(),
+            Some(10),
+            345,
+            &outcome,
+        );
+        finish_recording_with_handlers(
+            || {
+                events.borrow_mut().push("cleanup");
+                Ok(())
+            },
+            result,
+            outcome,
+            true,
+            false,
+            |_| {
+                events.borrow_mut().push("deliver");
+                Ok(())
+            },
+            |s| {
+                events.borrow_mut().push("json");
+                Ok(writeln!(stdout, "{s}")?)
+            },
+        )
+        .unwrap();
+        assert_eq!(*events.borrow(), vec!["cleanup", "json"]);
+        let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["text"], "raw text");
+        assert_eq!(parsed["raw_text"], "raw text");
+        assert_eq!(parsed["model"], "parakeet/parakeet-ultra");
+        assert_eq!(parsed["provider"], "parakeet");
+        assert_eq!(parsed["model_id"], "parakeet-ultra");
+        assert_eq!(parsed["history_id"], 10);
+        assert!(parsed["process"].is_null());
+        assert_eq!(parsed["timing"]["transcription_ms"], 345);
+        assert!(parsed["timing"]["process_ms"].is_null());
+
+        // 2. Successful action + explicit target (-o / -c / --paste): cleanup runs before delivery & JSON
+        let events = RefCell::new(Vec::new());
+        let mut stdout = Vec::new();
+        let mut delivered = String::new();
+        let outcome = process::ProcessOutcome::Succeeded {
+            action: "clean".into(),
+            text: "Clean text.".into(),
+            duration_ms: 900,
+        };
+        let result = super::super::output::TranscriptionResult::new(
+            &model,
+            "raw text".into(),
+            Some(11),
+            400,
+            &outcome,
+        );
+        finish_recording_with_handlers(
+            || {
+                events.borrow_mut().push("cleanup");
+                Ok(())
+            },
+            result,
+            outcome,
+            true,
+            true,
+            |text| {
+                events.borrow_mut().push("deliver");
+                delivered = text.to_string();
+                Ok(())
+            },
+            |s| {
+                events.borrow_mut().push("json");
+                Ok(writeln!(stdout, "{s}")?)
+            },
+        )
+        .unwrap();
+        assert_eq!(*events.borrow(), vec!["cleanup", "deliver", "json"]);
+        assert_eq!(delivered, "Clean text.");
+        let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["text"], "Clean text.");
+        assert_eq!(parsed["raw_text"], "raw text");
+        assert_eq!(parsed["process"]["action"], "clean");
+        assert_eq!(parsed["process"]["status"], "ok");
+        assert!(parsed["process"]["error"].is_null());
+        assert_eq!(parsed["timing"]["process_ms"], 900);
+
+        // 3. Failed action: cleanup runs, unprocessed text delivered, JSON written, returns ProcessingFailed
+        let events = RefCell::new(Vec::new());
+        let mut stdout = Vec::new();
+        let mut delivered = String::new();
+        let outcome = process::ProcessOutcome::Failed {
+            action: "clean".into(),
+            error: anyhow::anyhow!("boom"),
+            duration_ms: 250,
+        };
+        let result = super::super::output::TranscriptionResult::new(
+            &model,
+            "raw text".into(),
+            Some(12),
+            410,
+            &outcome,
+        );
+        let err = finish_recording_with_handlers(
+            || {
+                events.borrow_mut().push("cleanup");
+                Ok(())
+            },
+            result,
+            outcome,
+            true,
+            true,
+            |text| {
+                events.borrow_mut().push("deliver");
+                delivered = text.to_string();
+                Ok(())
+            },
+            |s| {
+                events.borrow_mut().push("json");
+                Ok(writeln!(stdout, "{s}")?)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*events.borrow(), vec!["cleanup", "deliver", "json"]);
+        assert_eq!(delivered, "raw text");
+        assert!(err.is::<process::ProcessingFailed>());
+        let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["text"], "raw text");
+        assert_eq!(parsed["raw_text"], "raw text");
+        assert_eq!(parsed["process"]["action"], "clean");
+        assert_eq!(parsed["process"]["status"], "failed");
+        assert_eq!(parsed["process"]["error"], "boom");
+        assert_eq!(parsed["timing"]["process_ms"], 250);
+    }
+
+    #[test]
+    fn record_text_mode_and_error_short_circuits_behave_as_expected() {
+        let model = SelectedModel {
+            provider_id: "parakeet".to_string(),
+            model_id: "parakeet-ultra".to_string(),
+        };
+
+        // Text mode delivers text without writing JSON and propagates ProcessingFailed.
+        let mut delivered = String::new();
+        let mut json_called = false;
+        let outcome = process::ProcessOutcome::Failed {
+            action: "clean".into(),
+            error: anyhow::anyhow!("agent failed"),
+            duration_ms: 50,
+        };
+        let result = super::super::output::TranscriptionResult::new(
+            &model,
+            "raw text".into(),
+            Some(1),
+            100,
+            &outcome,
+        );
+        let err = finish_recording_with_handlers(
+            || Ok(()),
+            result,
+            outcome,
+            false,
+            false,
+            |text| {
+                delivered = text.to_string();
+                Ok(())
+            },
+            |_| {
+                json_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(delivered, "raw text");
+        assert!(!json_called);
+        assert!(err.is::<process::ProcessingFailed>());
+
+        // Cleanup failure aborts before delivery or JSON output.
+        let mut deliver_called = false;
+        let mut json_called = false;
+        let outcome = process::ProcessOutcome::NotRun;
+        let result = super::super::output::TranscriptionResult::new(
+            &model,
+            "raw text".into(),
+            Some(1),
+            100,
+            &outcome,
+        );
+        let err = finish_recording_with_handlers(
+            || Err(anyhow::anyhow!("tty gone")),
+            result,
+            outcome,
+            true,
+            true,
+            |_| {
+                deliver_called = true;
+                Ok(())
+            },
+            |_| {
+                json_called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tty gone"));
+        assert!(!deliver_called);
+        assert!(!json_called);
+    }
+
+    #[test]
+    fn record_transcription_failure_returns_err_in_json_mode_and_ok_in_text_mode() {
+        // JSON mode: does not show blocking TUI error, cleans up, and returns Err (exit 1).
+        let mut state = (false, false);
+        let err = handle_transcription_failure(
+            &mut state,
+            true,
+            anyhow::anyhow!("provider down"),
+            |s, _| s.0 = true,
+            |s| {
+                s.1 = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(state, (false, true));
+        assert!(err
+            .to_string()
+            .contains("Transcription failed: provider down"));
+
+        // Human mode: shows TUI error, cleans up, and exits 0 (non-fatal).
+        let mut state = (false, false);
+        handle_transcription_failure(
+            &mut state,
+            false,
+            anyhow::anyhow!("provider down"),
+            |s, msg| s.0 = msg.contains("provider down"),
+            |s| {
+                s.1 = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(state, (true, true));
+    }
+
+    #[tokio::test]
+    async fn handle_record_rejects_action_picker_with_json_before_opening_tui() {
+        let config = OsttConfig::default();
+        let err = handle_record(
+            &config,
+            RecordOptions {
+                clipboard: false,
+                paste: false,
+                output_file: None,
+                process: Some(String::new()),
+                attachment: None,
+                model_override: None,
+                param_overrides: &[],
+                json: true,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("--format json"), "{err}");
     }
 }

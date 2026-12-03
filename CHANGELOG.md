@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ostt transcribe`, `ostt retry` and `ostt record` accept `--format json` and print a JSON object with `text`, `raw_text`, `model`, `provider`, `model_id`, `history_id`, `process` (`null` or `{action, status, error}`) and `timing` (`{transcription_ms, process_ms}`). With `-c`, `--paste` or `-o`, the text is still delivered there and the JSON is printed on stdout. Combining `--format json` with the interactive action picker (`-p` without an action) exits with status 2.
+
 ## 0.0.37 - 2026-12-02
 
 ### Added
