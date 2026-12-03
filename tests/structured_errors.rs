@@ -416,6 +416,7 @@ fn invalid_arguments_kind_through_real_commands_for_exit_2_and_exit_1() {
             "json",
         ],
         vec!["retry", "0", "--format", "json"],
+        vec!["retry", "99", "--format", "json"],
         vec!["model", "list", "--provider", "bogus", "--format", "json"],
     ] {
         let output = env.run(&args);

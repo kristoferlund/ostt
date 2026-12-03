@@ -43,18 +43,12 @@ pub async fn handle_retry(
 
     // Get recording by index (1-indexed, where 1 is most recent)
     let index = recording_index.unwrap_or(1);
-    if index < 1 {
+    if index < 1 || index > all_recordings.len() {
         return Err(crate::error::InvalidArguments::new(format!(
             "Recording index out of range. Available recordings: 1-{}",
             all_recordings.len()
         ))
         .into());
-    }
-    if index > all_recordings.len() {
-        return Err(anyhow::anyhow!(
-            "Recording index out of range. Available recordings: 1-{}",
-            all_recordings.len()
-        ));
     }
 
     let audio_path = &all_recordings[index - 1];

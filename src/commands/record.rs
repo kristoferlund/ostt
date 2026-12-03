@@ -195,6 +195,8 @@ fn show_recording_error(
 /// non-fatal (exit 0) so the saved recording remains in history.
 /// In `--format json` mode, the TUI closes without blocking and an error is
 /// returned (exit 1, empty stdout) so callers do not try to parse empty output.
+/// A transcription the user cancelled is not an error: like a cancelled
+/// recording, it exits 0 with empty stdout.
 fn handle_transcription_failure<T>(
     tui: &mut T,
     json: bool,
@@ -206,7 +208,7 @@ fn handle_transcription_failure<T>(
     if json {
         cleanup(tui)?;
         if error.is::<TranscriptionCancelled>() {
-            return Err(error);
+            return Ok(());
         }
         return Err(crate::error::ProviderError(error).into());
     }
@@ -1344,9 +1346,10 @@ mod tests {
         );
         assert!(format!("{err:#}").contains("provider down"));
 
-        // JSON mode user-cancelled transcription classifies as `other`, not `provider_error`.
+        // JSON mode user-cancelled transcription is a cancel, like a cancelled
+        // recording: no blocking TUI error, cleanup, exit 0 with empty stdout.
         let mut state = (false, false);
-        let err = handle_transcription_failure(
+        handle_transcription_failure(
             &mut state,
             true,
             TranscriptionCancelled.into(),
@@ -1356,9 +1359,8 @@ mod tests {
                 Ok(())
             },
         )
-        .unwrap_err();
+        .unwrap();
         assert_eq!(state, (false, true));
-        assert_eq!(crate::error::classify(&err), crate::error::ErrorKind::Other);
 
         // Human mode: shows TUI error, cleans up, and exits 0 (non-fatal).
         let mut state = (false, false);
