@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `ostt transcribe`, `ostt retry` and `ostt record` accept `--format json` and print a JSON object with `text`, `raw_text`, `model`, `provider`, `model_id`, `history_id`, `process` (`null` or `{action, status, error}`) and `timing` (`{transcription_ms, process_ms}`). With `-c`, `--paste` or `-o`, the text is still delivered there and the JSON is printed on stdout. Combining `--format json` with the interactive action picker (`-p` without an action) exits with status 2.
-- Commands invoked with `--format json` print structured JSON errors on stderr (`{"error": {"kind", "message", "causes"}}`) with stable `kind` values (`no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `invalid_arguments`, `other`), leaving human-mode stderr unchanged.
+- Commands invoked with `--format json` or `--format jsonl` print structured JSON errors on stderr (`{"error": {"kind", "message", "causes"}}`) with stable `kind` values (`no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `invalid_arguments`, `other`), leaving human-mode stderr unchanged.
+- `ostt model list --format json` now includes full catalog metadata for every entry: `local`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id` and `recommended_hardware` (`size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
+- `ostt model local download <id> --format jsonl` streams structured progress events on stdout (`progress`, `verifying`, `done`) instead of the stderr progress line, throttled to at most ~10 progress events per second.
 
 ## 0.0.37 - 2026-12-02
 
