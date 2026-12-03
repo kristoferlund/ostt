@@ -126,15 +126,25 @@ pub async fn handle_transcribe(
 
     let context = transcription::build_context(config_data, model_override, param_overrides)?;
 
-    // For stdin/PCM inputs targeting a local model, fail fast if the model is not
-    // downloaded before blocking on stdin or invoking ffmpeg.
-    if (from_stdin || input_format.is_some()) && context.config.provider.is_local() {
+    // Local models need a 16 kHz mono 16-bit PCM WAV. Stdin, raw PCM, and audio
+    // files in any other format go through a temporary file (converted with ffmpeg
+    // when needed), so `ostt transcribe clip.mp3` and `ostt transcribe - < clip.mp3`
+    // behave the same.
+    let is_local = context.config.provider.is_local();
+    let convert_file_for_local =
+        !from_stdin && input_format.is_none() && is_local && !is_ready_local_wav(&file);
+    let use_temp_audio = from_stdin || input_format.is_some() || convert_file_for_local;
+
+    // Fail fast if a local model is not downloaded, before blocking on stdin or
+    // invoking ffmpeg. Checked for every local input so the error is the same
+    // whichever way the audio arrives.
+    if is_local {
         crate::transcription::local_models::resolve_installed_model_path(
             &context.selected_model.model_id,
         )?;
     }
 
-    let (text, transcription_ms) = if from_stdin || input_format.is_some() {
+    let (text, transcription_ms) = if use_temp_audio {
         prepare_and_transcribe_temp_audio(
             &context.config,
             file,
@@ -302,7 +312,17 @@ async fn prepare_temp_audio_input(
             tracing::debug!("Wrote temporary WAV to {}", temp_path.path().display());
             temp_path
         }
-        (false, None) => unreachable!("caller handles existing files directly"),
+        (false, None) => {
+            // An existing file in a format local models cannot read directly:
+            // convert it straight into a temporary 16 kHz mono WAV.
+            tracing::info!(
+                "Converting {} to 16 kHz mono WAV for local transcription",
+                file.display()
+            );
+            let runtime_dir = crate::app_dirs::runtime_dir();
+            crate::app_dirs::private_dir(&runtime_dir)?;
+            return convert_to_local_wav(&file, &runtime_dir).await;
+        }
     };
 
     // Local models require a complete 16 kHz mono 16-bit PCM WAV. If the stdin/PCM
@@ -398,7 +418,8 @@ async fn convert_to_local_wav(
     let output = tokio::select! {
         result = child.wait_with_output() => result.map_err(|e| anyhow::anyhow!("Failed to wait for ffmpeg: {e}"))?,
         signal = ending.recv() => crate::process::group::end_by(signal, &mut group, || {
-            let _ = std::fs::remove_file(input_path);
+            // Never remove `input_path` here: it may be the user's own audio file.
+            // Temporary inputs are tracked and removed by `cleanup_active_temp_audio`.
             let _ = std::fs::remove_file(output_path);
             cleanup_active_temp_audio();
         }),
@@ -605,14 +626,14 @@ fn write_s16le_stream_to_temp_wav_with_limit<R: Read>(
             slice = &slice[1..];
         }
 
-        let mut chunks = slice.chunks_exact(2);
-        for pair in &mut chunks {
-            let sample = i16::from_le_bytes([pair[0], pair[1]]);
+        let (pairs, remainder) = slice.as_chunks::<2>();
+        for pair in pairs {
+            let sample = i16::from_le_bytes(*pair);
             writer
                 .write_sample(sample)
                 .map_err(|e| anyhow::anyhow!("Failed to write PCM sample to temporary WAV: {e}"))?;
         }
-        if let [last] = chunks.remainder() {
+        if let [last] = remainder {
             pending_byte = Some(*last);
         }
 
@@ -966,6 +987,44 @@ mod tests {
         assert!(
             !converted_path.exists(),
             "converted temp WAV must be deleted on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_model_file_in_another_format_is_converted_and_source_is_kept() {
+        if crate::recording::find_ffmpeg().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip-48k.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&source, spec).unwrap();
+        for _ in 0..4800 {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert!(!is_ready_local_wav(&source));
+
+        let converted_path = {
+            let converted = prepare_temp_audio_input(source.clone(), false, None, None, true)
+                .await
+                .expect("ffmpeg converts the file to 16 kHz mono WAV");
+            assert!(is_ready_local_wav(converted.path()));
+            assert_ne!(converted.path(), source.as_path());
+            converted.path().to_path_buf()
+        };
+        assert!(
+            !converted_path.exists(),
+            "converted temp WAV must be deleted on drop"
+        );
+        assert!(
+            source.exists(),
+            "the user's source file must never be removed"
         );
     }
 }
