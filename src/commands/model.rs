@@ -285,6 +285,8 @@ pub fn handle_model_current(json: bool) -> anyhow::Result<()> {
     let full = format!("{}/{}", selected.provider_id, selected.model_id);
     if json {
         let local = TranscriptionProvider::is_local_id(&selected.provider_id);
+        let streaming =
+            local && local_models::is_model_streaming(&selected.provider_id, &selected.model_id);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -292,6 +294,7 @@ pub fn handle_model_current(json: bool) -> anyhow::Result<()> {
                 "provider": selected.provider_id,
                 "model_id": selected.model_id,
                 "local": local,
+                "streaming": streaming,
             }))?
         );
     } else {
@@ -899,6 +902,41 @@ mod tests {
             assert!(err.to_string().contains("No model selected"));
             let err_json = handle_model_current(true).expect_err("unset model json must fail");
             assert!(err_json.to_string().contains("No model selected"));
+        });
+    }
+
+    #[test]
+    fn is_model_streaming_reads_registry_and_custom_models_offline() {
+        with_isolated_dirs(|models_dir| {
+            let entry = local_models::RegistryEntry {
+                id: "nemotron-3.5-asr-streaming-0.6b".to_string(),
+                provider_id: "parakeet".to_string(),
+                name: "Nemotron Streaming".to_string(),
+                description: String::new(),
+                languages: vec!["en".to_string()],
+                size_mb: 717,
+                url: "https://example.com/nemotron.gguf".to_string(),
+                recommended_hardware: None,
+                sha256: None,
+                category: None,
+                group_id: Some("nemotron".to_string()),
+                streaming: true,
+            };
+            std::fs::write(
+                models_dir.join("registry.json"),
+                serde_json::to_vec(&[entry, parakeet_entry()]).unwrap(),
+            )
+            .unwrap();
+
+            assert!(local_models::is_model_streaming(
+                "parakeet",
+                "nemotron-3.5-asr-streaming-0.6b"
+            ));
+            assert!(!local_models::is_model_streaming(
+                "parakeet",
+                "parakeet-ultra"
+            ));
+            assert!(!local_models::is_model_streaming("openai", "whisper-1"));
         });
     }
 

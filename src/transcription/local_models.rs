@@ -1026,6 +1026,14 @@ fn find_model_entry(model_id: &str) -> Result<RegistryEntry, ModelError> {
     find_model_entry_in(model_id, &registry_entries, &state)
 }
 
+/// Returns whether a local `(provider_id, model_id)` is known to support
+/// streaming from custom models or the cached registry (without network I/O).
+pub fn is_model_streaming(provider_id: &str, model_id: &str) -> bool {
+    find_model_entry_for_provider(provider_id, model_id)
+        .map(|entry| entry.streaming)
+        .unwrap_or(false)
+}
+
 fn find_model_entry_for_provider(
     provider_id: &str,
     model_id: &str,
