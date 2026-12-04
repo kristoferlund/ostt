@@ -5,7 +5,7 @@
 use crate::commands;
 use crate::logging;
 use anyhow::anyhow;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::{generate, Shell};
 use std::env;
 use std::fs;
@@ -63,10 +63,10 @@ const VERSION: &str = env!("OSTT_VERSION");
 #[command(version = VERSION)]
 #[command(about = "\n\n┏┓┏╋╋ \n┗┛┛┗┗")]
 #[command(
-    long_about = "\n\n┏┓┏╋╋ \n┗┛┛┗┗\n\nA terminal-based speech-to-text recorder with real-time waveform visualization\nand automatic transcription support.\n\nDEFAULT COMMAND:\n    If no command is specified, 'record' is used by default.\n    Record options (-c, -o) can be used without explicitly saying 'record'.\n\nEXAMPLES:\n    # Record and pipe to other command (default stdout)\n    $ ostt | grep word\n    $ ostt record | grep word\n    \n    # Record and copy to clipboard\n    $ ostt -c\n    $ ostt record -c\n    $ ostt -m deepgram/nova-3 -c\n    \n    # Record and write to file\n    $ ostt -o output.txt\n    $ ostt record -o output.txt\n    \n    # Retry most recent recording and pipe output\n    $ ostt retry | wc -w\n    \n    # Retry recording #2 and copy to clipboard\n    $ ostt retry 2 -c\n    \n    # Transcribe a pre-recorded audio file\n    $ ostt transcribe recording.ogg\n    $ ostt transcribe recording.ogg -m openai/gpt-4o-transcribe\n    \n    # Transcribe and copy to clipboard\n    $ ostt transcribe voice-memo.mp3 -c\n    \n    # Set up authentication for cloud providers\n    $ ostt auth\n    \n    # Choose cloud or local transcription model\n    $ ostt model\n    \n    # View your transcription history\n    $ ostt history\n    \n    # Manage transcription keywords\n    $ ostt keyword\n\n    # Manage deterministic text replace rules\n    $ ostt replace\n    \n    # Edit configuration file\n    $ ostt config"
+    long_about = "\n\n┏┓┏╋╋ \n┗┛┛┗┗\n\nA terminal-based speech-to-text recorder with real-time waveform visualization\nand automatic transcription support.\n\nDEFAULT COMMAND:\n    If no command is specified, 'record' is used by default.\n    Record options (-c, --paste, -o, -p, -m, --format, --param) can be used\n    without explicitly saying 'record'.\n\nEXAMPLES:\n    ostt -c                                    Record and copy to clipboard\n    ostt --paste                               Record and paste into the focused app\n    ostt -p clean -c                           Record, run a processing action, and copy\n    ostt transcribe meeting.mp3                Transcribe an audio file\n    ostt transcribe - --stream --format jsonl  Stream live 16 kHz PCM from stdin\n    ostt retry -m whisper/turbo                Re-transcribe last recording with another model\n    ostt model                                 Choose or download local and cloud models\n    ostt daemon start                          Keep the active local model loaded in memory\n    ostt launch --paste                        Open the global hotkey popup recorder"
 )]
 #[command(
-    after_help = "CONFIGURATION:\n    Config file:        ~/.config/ostt/ostt.toml\n    Logs:               ~/.local/state/ostt/ostt.log.*\n\nFor more information, visit: https://github.com/kristoferlund/ostt"
+    after_help = "CONFIGURATION:\n    Config file:        ~/.config/ostt/ostt.toml\n    Logs:               ~/.local/state/ostt/ostt.log.*\n\nRun 'ostt <command> --help' for command options and examples.\nDocs: https://ostt.ai"
 )]
 struct Cli {
     /// Copy transcription to clipboard instead of stdout (record default command)
@@ -78,7 +78,7 @@ struct Cli {
     paste: bool,
 
     /// Write transcription to file instead of stdout (record default command)
-    #[arg(short, long, value_name = "FILE")]
+    #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
     output: Option<String>,
 
     /// Enable processing after transcription. If the action fails, the unprocessed
@@ -167,7 +167,7 @@ enum Commands {
         paste: bool,
 
         /// Write transcription to file instead of stdout
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         output: Option<String>,
 
         /// Enable processing after transcription. Optionally specify action ID to skip picker.
@@ -207,7 +207,7 @@ enum Commands {
         paste: bool,
 
         /// Write transcription to file instead of stdout
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         output: Option<String>,
 
         /// Enable processing after transcription. Optionally specify action ID to skip picker.
@@ -234,16 +234,10 @@ enum Commands {
     /// Transcribe an existing audio file, or pass '-' to read audio from stdin,
     /// using the configured provider/model. Supports the same output options as
     /// record and retry.
-    ///
-    /// Examples:
-    ///   ostt transcribe recording.ogg
-    ///   ostt transcribe voice-memo.mp3 -c
-    ///   ostt transcribe meeting.wav -o transcript.txt
-    ///   ostt transcribe audio.ogg | grep keyword
-    ///   ostt transcribe - < recording.wav
-    ///   ostt transcribe - --input-format s16le --sample-rate 16000 < raw.pcm
-    ///   ostt transcribe - --stream --format jsonl < raw.pcm
-    #[command(visible_alias = "t")]
+    #[command(
+        visible_alias = "t",
+        after_help = "EXAMPLES:\n    ostt transcribe recording.ogg\n    ostt transcribe voice-memo.mp3 -c\n    ostt transcribe meeting.wav -o transcript.txt\n    ostt transcribe - < recording.wav\n    ostt transcribe - --input-format s16le --sample-rate 16000 < raw.pcm\n    ostt transcribe - --stream --format jsonl < raw.pcm"
+    )]
     Transcribe {
         /// Path to the audio file to transcribe, or '-' to read audio from stdin
         #[arg(value_name = "FILE")]
@@ -276,7 +270,7 @@ enum Commands {
         paste: bool,
 
         /// Write transcription to file instead of stdout
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         output: Option<String>,
 
         /// Enable processing after transcription. Optionally specify action ID to skip picker.
@@ -293,7 +287,7 @@ enum Commands {
         #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
         model: Option<String>,
 
-        /// Output format (`jsonl` is the output of `--stream`)
+        /// Output format (jsonl requires --stream)
         #[arg(
             long,
             value_enum,
@@ -325,8 +319,9 @@ enum Commands {
 
     /// Choose and manage cloud or local transcription models
     ///
-    /// Opens an interactive model picker. Choose a cloud model from authenticated
-    /// providers, download and activate local models, or add a custom local model.
+    /// Opens an interactive model picker with Local, Local Streaming, and Cloud
+    /// tabs. Download and activate local models, start or stop the daemon, select
+    /// cloud models from authenticated providers, or add a custom local model.
     #[command(name = "model")]
     Model {
         #[command(subcommand)]
@@ -394,7 +389,7 @@ enum Commands {
     /// Shows the action picker if no action is specified.
     ///
     #[command(
-        after_help = "EXAMPLES:\n    ostt process                      Process most recent, show picker\n    ostt process clean                Process most recent with the clean action\n    ostt process 5                    Process #5, show picker\n    ostt process 5 clean -c           Process #5 with clean, copy to clipboard\n    ostt process list                 List configured actions"
+        after_help = "EXAMPLES:\n    ostt process                      Process most recent, show picker\n    ostt process clean                Process most recent with the clean action\n    ostt process 5                    Process #5, show picker\n    ostt process 5 clean -c           Process #5 with clean, copy to clipboard\n    ostt process - clean              Process text read from stdin\n    ostt process list                 List configured actions"
     )]
     #[command(visible_alias = "p")]
     Process {
@@ -416,7 +411,7 @@ enum Commands {
         paste: bool,
 
         /// Write result to file instead of stdout (shadows global -o)
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
         output: Option<String>,
 
         /// Image to send to the action (AI actions get the image, bash actions
@@ -436,12 +431,10 @@ enum Commands {
     /// running ostt process, which finishes recording and triggers transcription.
     ///
     /// Configure window settings in ~/.config/ostt/ostt.toml under [popup].
-    ///
-    /// Examples:
-    ///   ostt launch -c                  # Record, transcribe, copy to clipboard
-    ///   ostt launch -c -p clean         # Record, transcribe, clean, copy
-    ///   ostt launch -- -c -p translate  # Record, transcribe, translate, copy
-    #[command(visible_alias = "l")]
+    #[command(
+        visible_alias = "l",
+        after_help = "EXAMPLES:\n    ostt launch --paste             Record, transcribe, paste into focused app\n    ostt launch -c                  Record, transcribe, copy to clipboard\n    ostt launch -c -p clean         Record, transcribe, clean, copy\n    ostt launch -- -c -p translate  Pass flags through to the popup instance"
+    )]
     Launch {
         /// Arguments to pass to the ostt instance (e.g. "-c", "-p clean")
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -452,12 +445,9 @@ enum Commands {
     ///
     /// Generate completion script for your shell. Save the output to your
     /// shell's completion directory or source it directly.
-    ///
-    /// Examples:
-    ///   ostt completions bash > ostt.bash
-    ///   ostt completions zsh > _ostt
-    ///   ostt completions fish > ostt.fish
-    ///   ostt completions install bash
+    #[command(
+        after_help = "EXAMPLES:\n    ostt completions bash > ostt.bash\n    ostt completions zsh > _ostt\n    ostt completions fish > ostt.fish\n    ostt completions install bash"
+    )]
     Completions {
         /// The shell to generate completions for
         #[arg(value_enum)]
@@ -477,17 +467,12 @@ enum Commands {
     ///
     /// The daemon keeps a local model (Whisper, Parakeet, Moonshine, or Voxtral)
     /// loaded in memory so transcriptions start instantly instead of reloading the
-    /// model on every call.
-    /// It always serves the currently active model (configured with `ostt model`).
-    ///
-    /// Examples:
-    ///   ostt daemon start            # start the daemon for the active model
-    ///   ostt daemon stop             # stop the running daemon
-    ///   ostt daemon restart          # restart with the current active model
-    ///   ostt daemon status           # show running status and service info
-    ///   ostt daemon install          # install as a login service (auto-start)
-    ///   ostt daemon uninstall        # remove the login service
-    #[command(visible_alias = "d")]
+    /// model on every call. It always serves the currently active model
+    /// (configured with `ostt model`).
+    #[command(
+        visible_alias = "d",
+        after_help = "EXAMPLES:\n    ostt daemon start        Start the daemon for the active local model\n    ostt daemon stop         Stop the running daemon\n    ostt daemon restart      Restart with the current active local model\n    ostt daemon status       Show running status and service info\n    ostt daemon install      Install as a login service (auto-start)\n    ostt daemon uninstall    Remove the login service"
+    )]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
@@ -1103,7 +1088,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 fs::File::create(&path).map_err(|e| anyhow!("Failed to create {path:?}: {e}"))?;
             generate(
                 *shell,
-                &mut Cli::command(),
+                &mut completion_command(),
                 "ostt",
                 &mut io::BufWriter::new(file),
             );
@@ -1114,7 +1099,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             shell: Some(shell),
             command: None,
         }) => {
-            generate(*shell, &mut Cli::command(), "ostt", &mut io::stdout());
+            generate(*shell, &mut completion_command(), "ostt", &mut io::stdout());
             return Ok(());
         }
         Some(Commands::Completions {
@@ -1437,6 +1422,39 @@ pub async fn run() -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+/// Returns the CLI command definition without hidden subcommands (such as
+/// `daemon run`), so shell completion scripts only suggest public commands.
+fn completion_command() -> clap::Command {
+    without_hidden_subcommands(Cli::command())
+}
+
+/// Removes hidden subcommands from `cmd` at every depth. clap cannot remove a
+/// subcommand, so a command that has hidden ones is rebuilt from what the
+/// completion generators read: its name, help, aliases, arguments and
+/// remaining subcommands.
+fn without_hidden_subcommands(cmd: clap::Command) -> clap::Command {
+    if !cmd.get_subcommands().any(clap::Command::is_hide_set) {
+        return cmd.mut_subcommands(without_hidden_subcommands);
+    }
+    use clap::builder::{Resettable, Str};
+    clap::Command::new(cmd.get_name().to_owned())
+        .about(Resettable::from(cmd.get_about().cloned()))
+        .long_about(Resettable::from(cmd.get_long_about().cloned()))
+        .version(Resettable::from(
+            cmd.get_version().map(|v| Str::from(v.to_owned())),
+        ))
+        .visible_aliases(cmd.get_visible_aliases().map(str::to_owned))
+        .args(cmd.get_arguments().cloned())
+        .groups(cmd.get_groups().cloned())
+        .subcommand_required(cmd.is_subcommand_required_set())
+        .subcommands(
+            cmd.get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .cloned()
+                .map(without_hidden_subcommands),
+        )
 }
 
 fn completion_dir(shell: Shell) -> PathBuf {
@@ -1781,12 +1799,87 @@ mod tests {
     fn cli_generates_shell_completions_without_panicking() {
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let mut output = Vec::new();
-            generate(shell, &mut Cli::command(), "ostt", &mut output);
+            generate(shell, &mut completion_command(), "ostt", &mut output);
             assert!(!output.is_empty());
             let output = String::from_utf8_lossy(&output);
             assert!(!output.contains(crate::paste::PASTE_HELPER));
             assert!(!output.contains(crate::paste::RESTORE_CLIPBOARD_HELPER));
+            // Streaming and headless flags must be present in completions.
+            let flag_prefix = if shell == Shell::Fish { "-l " } else { "--" };
+            assert!(output.contains(&format!("{flag_prefix}stream")));
+            assert!(output.contains(&format!("{flag_prefix}input-format")));
+            assert!(output.contains(&format!("{flag_prefix}sample-rate")));
+            assert!(output.contains("jsonl"));
+            assert!(output.contains("paste"));
+            if shell == Shell::Zsh {
+                assert!(output.contains(
+                    "--output=[Write transcription to file instead of stdout]:FILE:_files"
+                ));
+            }
         }
+    }
+
+    #[test]
+    fn completion_command_omits_hidden_subcommands_at_every_depth() {
+        /// Every subcommand path below `cmd`, and whether it is hidden or
+        /// below a hidden subcommand.
+        fn subcommand_paths(cmd: &clap::Command, path: &str, hidden: bool) -> Vec<(String, bool)> {
+            cmd.get_subcommands()
+                .flat_map(|sub| {
+                    let sub_path = format!("{path} {}", sub.get_name());
+                    let sub_hidden = hidden || sub.is_hide_set();
+                    let mut paths = vec![(sub_path.clone(), sub_hidden)];
+                    paths.extend(subcommand_paths(sub, &sub_path, sub_hidden));
+                    paths
+                })
+                .collect()
+        }
+
+        let full = Cli::command();
+        let all = subcommand_paths(&full, "ostt", false);
+        assert!(
+            all.iter().any(|(_, hidden)| *hidden),
+            "the CLI should have hidden subcommands for this test to check"
+        );
+        let expected: Vec<_> = all
+            .into_iter()
+            .filter(|(_, hidden)| !hidden)
+            .map(|(path, _)| path)
+            .collect();
+        let pruned = completion_command();
+        let public: Vec<_> = subcommand_paths(&pruned, "ostt", false)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(public, expected);
+
+        // The rebuilt `daemon` keeps what completions show for it.
+        let full_daemon = full.find_subcommand("daemon").unwrap();
+        let daemon = pruned.find_subcommand("daemon").unwrap();
+        assert_eq!(daemon.get_about(), full_daemon.get_about());
+        assert_eq!(
+            daemon.get_visible_aliases().collect::<Vec<_>>(),
+            full_daemon.get_visible_aliases().collect::<Vec<_>>()
+        );
+        assert!(daemon.is_subcommand_required_set());
+    }
+
+    #[test]
+    fn cli_help_is_concise_and_points_to_docs() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("https://ostt.ai"));
+        assert!(help.contains("ostt <command> --help"));
+        assert!(help.contains("ostt transcribe - --stream --format jsonl"));
+        let example_lines = help
+            .lines()
+            .skip_while(|line| line.trim() != "EXAMPLES:")
+            .skip(1)
+            .take_while(|line| !line.trim().is_empty())
+            .count();
+        assert!(
+            example_lines <= 10,
+            "top-level help should have at most 10 examples, got {example_lines}"
+        );
     }
 
     #[test]

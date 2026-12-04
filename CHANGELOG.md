@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added local `moonshine` (Moonshine / Moonshine Streaming) and `voxtral` (Voxtral Realtime) providers backed by `transcribe.cpp`, supporting both batch and streaming transcription.
 - Organized the `ostt model` TUI into three tabs (`Local`, `Local Streaming`, `Cloud`) using `ratcn` tabs (`←`/`→` or click to switch), and added a confirmation dialog offering to start the local daemon when activating a streaming model while the daemon is off.
 
+### Changed
+
+- `ostt --help` lists fewer, shorter examples and points to `ostt <command> --help` and https://ostt.ai. The examples for `transcribe`, `launch`, `daemon` and `completions` moved to the end of their own `--help`.
+
+### Fixed
+
+- Shell completions no longer suggest hidden internal subcommands, such as `daemon run` and its options, and complete file paths for `-o`/`--output`.
+
 ## 0.0.37 - 2026-12-02
 
 ### Added
