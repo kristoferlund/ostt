@@ -45,8 +45,16 @@ pub struct RegistryEntry {
     pub category: Option<String>,
     #[serde(default)]
     pub group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Whether the model supports `ostt transcribe - --stream`. Always
+    /// written to the cache and the state, so that an entry without it is
+    /// known to come from ostt 0.0.37 or older, which did not record it.
+    #[serde(default)]
     pub streaming: bool,
+}
+
+/// Whether a stored registry entry records `streaming`.
+fn records_streaming(entry: &serde_json::Value) -> bool {
+    entry.get("streaming").is_some()
 }
 
 fn default_local_provider_id() -> String {
@@ -658,15 +666,67 @@ fn is_direct_model_file_url(url: &Url) -> bool {
 }
 
 pub fn load_state() -> LocalModelState {
-    let path = state_path();
-    if !path.exists() {
+    load_state_with(inspect_streaming)
+}
+
+/// Whether the installed `entry` at `path` supports streaming, found by
+/// loading it on the CPU. A Whisper model never does, as transcribe.cpp has no
+/// Whisper streaming, so it is not loaded: a large one takes seconds.
+fn inspect_streaming(entry: &RegistryEntry, path: &Path) -> anyhow::Result<bool> {
+    if entry.provider_id == "whisper" {
+        return Ok(false);
+    }
+    Ok(crate::transcription::engine::inspect_model_file(path)?.streaming)
+}
+
+/// Loads the state. Custom models registered by ostt 0.0.37 or older do not
+/// record `streaming`, so each one's installed file is inspected with
+/// `inspect_streaming`, once: the result is saved, and a model that is not
+/// installed or cannot be inspected is saved as not streaming.
+fn load_state_with(
+    inspect_streaming: impl Fn(&RegistryEntry, &Path) -> anyhow::Result<bool>,
+) -> LocalModelState {
+    let Some(document) = fs::read(state_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
         return LocalModelState::default();
+    };
+    let unrecorded: Vec<String> = document["custom_models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| !records_streaming(entry))
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    let Ok(mut state) = serde_json::from_value::<LocalModelState>(document) else {
+        return LocalModelState::default();
+    };
+    if unrecorded.is_empty() {
+        return state;
     }
 
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default()
+    for entry in state
+        .custom_models
+        .iter_mut()
+        .filter(|entry| unrecorded.contains(&entry.id))
+    {
+        let path = model_destination(entry);
+        if !path.exists() {
+            continue;
+        }
+        match inspect_streaming(entry, &path) {
+            Ok(streaming) => entry.streaming = streaming,
+            Err(error) => tracing::warn!(
+                "Failed to inspect custom model '{}' for streaming support: {error}",
+                entry.id
+            ),
+        }
+    }
+    if let Err(error) = save_state(&state) {
+        tracing::warn!("Failed to save the streaming support of custom models: {error}");
+    }
+    state
 }
 
 async fn resolve_direct_model_file_url(url: Url) -> anyhow::Result<RegistryEntry> {
@@ -1071,12 +1131,69 @@ fn find_model_entry(model_id: &str) -> Result<RegistryEntry, ModelError> {
     find_model_entry_in(model_id, &registry_entries, &state)
 }
 
-/// Returns whether a local `(provider_id, model_id)` is known to support
-/// streaming from custom models or the cached registry (without network I/O).
+/// Returns whether the local `provider_id/model_id` supports streaming,
+/// according to its custom model entry or the cached registry, without
+/// network I/O. A registry cached by ostt 0.0.37 or older does not record
+/// that, so the installed model is inspected instead, once: the result is
+/// saved in the cache, and a model that cannot be inspected is saved as not
+/// streaming.
 pub fn is_model_streaming(provider_id: &str, model_id: &str) -> bool {
-    find_model_entry_for_provider(provider_id, model_id)
-        .map(|entry| entry.streaming)
-        .unwrap_or(false)
+    is_model_streaming_with(provider_id, model_id, inspect_streaming)
+}
+
+fn is_model_streaming_with(
+    provider_id: &str,
+    model_id: &str,
+    inspect_streaming: impl Fn(&RegistryEntry, &Path) -> anyhow::Result<bool>,
+) -> bool {
+    let is_model = |entry: &RegistryEntry| entry.provider_id == provider_id && entry.id == model_id;
+    if let Some(custom) = load_state()
+        .custom_models
+        .iter()
+        .find(|entry| is_model(entry))
+    {
+        return custom.streaming;
+    }
+    let Ok(bytes) = fs::read(registry_cache_path()) else {
+        return false;
+    };
+    let (Ok(entries), Ok(mut stored)) = (
+        serde_json::from_slice::<Vec<RegistryEntry>>(&bytes),
+        serde_json::from_slice::<Vec<serde_json::Value>>(&bytes),
+    ) else {
+        return false;
+    };
+    let Some(index) = entries.iter().position(is_model) else {
+        return false;
+    };
+    let entry = &entries[index];
+    if records_streaming(&stored[index]) {
+        return entry.streaming;
+    }
+    let path = Some(model_destination(entry))
+        .filter(|path| path.exists())
+        .or_else(|| find_installed_file_by_id(model_id).ok());
+    let Some(path) = path else {
+        return false;
+    };
+    let streaming = inspect_streaming(entry, &path).unwrap_or_else(|error| {
+        tracing::warn!("Failed to inspect local model '{model_id}' for streaming support: {error}");
+        false
+    });
+    // Only this entry: the others are still unknown, not non-streaming.
+    stored[index]["streaming"] = serde_json::Value::Bool(streaming);
+    let saved = serde_json::to_vec_pretty(&stored)
+        .map_err(anyhow::Error::from)
+        .and_then(|content| {
+            Ok(crate::app_dirs::write_private(
+                &registry_cache_path(),
+                &content,
+            )?)
+        });
+    if let Err(error) = saved {
+        tracing::warn!("Failed to save the streaming support of '{model_id}': {error}");
+    }
+    streaming
 }
 
 fn find_model_entry_for_provider(
@@ -2342,5 +2459,120 @@ mod tests {
             .await
             .expect_err("a bare file name has no models directory");
         assert!(error.to_string().contains("no parent directory"));
+    }
+
+    /// A stored entry as ostt 0.0.37 wrote it, without `streaming`.
+    fn legacy_entry_json(entry: &RegistryEntry) -> serde_json::Value {
+        let mut value = serde_json::to_value(entry).unwrap();
+        value.as_object_mut().unwrap().remove("streaming");
+        value
+    }
+
+    // The Omarchy plugin and the model screen offer streaming only for models
+    // that record it, so a streaming custom model registered before ostt
+    // recorded it must not stay non-streaming.
+    #[test]
+    fn load_state_records_streaming_of_older_custom_models_once() {
+        with_isolated_data_dir(|_| {
+            let legacy = registry_entry("legacy-streaming");
+            let not_installed = registry_entry("not-installed");
+            let recorded = registry_entry("recorded");
+            let document = serde_json::json!({
+                "version": 1,
+                "custom_models": [
+                    legacy_entry_json(&legacy),
+                    legacy_entry_json(&not_installed),
+                    serde_json::to_value(&recorded).unwrap(),
+                ],
+            });
+            fs::create_dir_all(models_dir()).unwrap();
+            fs::write(state_path(), serde_json::to_vec(&document).unwrap()).unwrap();
+            for entry in [&legacy, &recorded] {
+                fs::write(model_destination(entry), [1]).unwrap();
+            }
+            let inspected = Mutex::new(Vec::new());
+
+            let state = load_state_with(|_, path| {
+                inspected.lock().unwrap().push(path.to_path_buf());
+                Ok(true)
+            });
+
+            assert_eq!(*inspected.lock().unwrap(), [model_destination(&legacy)]);
+            let streaming: Vec<_> = state
+                .custom_models
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.streaming))
+                .collect();
+            assert_eq!(
+                streaming,
+                [
+                    ("legacy-streaming", true),
+                    ("not-installed", false),
+                    ("recorded", false)
+                ]
+            );
+            let state = load_state_with(|_, _| panic!("streaming is recorded now"));
+            assert!(state.custom_models[0].streaming);
+        });
+    }
+
+    // The Omarchy plugin asks `ostt model current --format json` before every
+    // dictation, with a short timeout: a registry cached by an older version
+    // must be resolved locally, and only once.
+    #[test]
+    fn is_model_streaming_inspects_a_model_from_an_older_registry_cache_once() {
+        with_isolated_data_dir(|_| {
+            let mut nemotron = remote_registry_entry("nemotron-streaming");
+            nemotron.provider_id = "parakeet".to_string();
+            let mut not_installed = remote_registry_entry("not-installed");
+            not_installed.provider_id = "parakeet".to_string();
+            fs::create_dir_all(models_dir()).unwrap();
+            fs::write(
+                registry_cache_path(),
+                serde_json::to_vec(&[
+                    legacy_entry_json(&nemotron),
+                    legacy_entry_json(&not_installed),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(model_destination(&nemotron), [1]).unwrap();
+            let inspected = Mutex::new(Vec::new());
+            let inspect = |entry: &RegistryEntry, _: &Path| {
+                inspected.lock().unwrap().push(entry.id.clone());
+                Ok(true)
+            };
+
+            assert!(is_model_streaming_with(
+                "parakeet",
+                "nemotron-streaming",
+                inspect
+            ));
+            assert!(!is_model_streaming_with(
+                "parakeet",
+                "not-installed",
+                inspect
+            ));
+            assert!(is_model_streaming_with(
+                "parakeet",
+                "nemotron-streaming",
+                |_, _| { panic!("streaming is recorded now") }
+            ));
+
+            assert_eq!(*inspected.lock().unwrap(), ["nemotron-streaming"]);
+            let stored: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(registry_cache_path()).unwrap()).unwrap();
+            assert_eq!(stored[0]["streaming"], true);
+            assert!(
+                !records_streaming(&stored[1]),
+                "a model not inspected stays unknown"
+            );
+        });
+    }
+
+    #[test]
+    fn whisper_models_are_not_loaded_to_learn_they_do_not_stream() {
+        let entry = registry_entry("large-v3");
+        assert!(!inspect_streaming(&entry, Path::new("/nonexistent/large-v3.bin")).unwrap());
     }
 }
