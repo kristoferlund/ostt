@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Moonshine Streaming models no longer crash ostt, or the local daemon, on audio longer than 82 seconds. A longer recording or file is transcribed in chunks split at pauses, and a stream starts a new segment at a pause about every 30 seconds, which also keeps long streams fast and their partials cumulative.
 - Shell completions no longer suggest hidden internal subcommands, such as `daemon run` and its options, and complete file paths for `-o`/`--output`.
 - A model download that is killed no longer leaves its partial file in the models directory: the next download removes it. Downloads are written to a private (0600) temporary file.
 
