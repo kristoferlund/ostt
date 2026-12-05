@@ -469,7 +469,7 @@ mod tests {
             prompt: Some("A Rust code review.".to_string()),
             ..Default::default()
         };
-        // Whisper renders both into its prompt slot as "Glossary: OSTT A Rust code review."
+        // Whisper renders both into its prompt slot as "OSTT A Rust code review."
         let options = run_options("whisper", |_| true, &config);
         assert_eq!(options.vocabulary, ["OSTT"]);
         assert_eq!(options.prompt.as_deref(), Some("A Rust code review."));

@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Local models run on `transcribe.cpp` 0.4.2 (was 0.4.0). Model weights are memory-mapped instead of copied into memory, Parakeet models drop a padding frame before the encoder, and Whisper's keyword prompt is a plain comma-separated list instead of `Glossary: …`.
 - `ostt model local remove <provider>/<id>` checks the provider: `whisper/<parakeet-id>` now fails with an error naming the model's provider instead of deleting the Parakeet model. A bare `<id>` works as before.
 - In `ostt model`, a custom model's ID only has to differ from other local models' IDs, so it may now match a cloud model or an `[http.<name>]` or `[command.<name>]` profile.
 - Message dialogs in `ostt model` wrap their text to the terminal width, left-aligned.
