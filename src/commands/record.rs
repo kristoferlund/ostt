@@ -33,7 +33,7 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
         param_overrides,
         json,
     } = options;
-    super::output::reject_picker_for_json(json, process.as_deref())?;
+    super::output::reject_picker_for_json(json.then_some("--format json"), process.as_deref())?;
     tracing::info!("=== ostt Audio Recorder Started ===");
     tracing::info!(
         "Configuration loaded: device={}, peak_threshold={}%, reference_level={}",
@@ -466,7 +466,7 @@ fn finish_recording_with_handlers(
     json: bool,
     has_explicit_target: bool,
     deliver_text: impl FnOnce(&str) -> anyhow::Result<()>,
-    write_json: impl FnOnce(&str) -> anyhow::Result<()>,
+    write_json: impl FnOnce(&super::output::TranscriptionResult) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     cleanup()?;
     super::output::deliver_transcription_result_with_json_writer(
@@ -1137,9 +1137,13 @@ mod tests {
                 events.borrow_mut().push("deliver");
                 Ok(())
             },
-            |s| {
+            |result| {
                 events.borrow_mut().push("json");
-                Ok(writeln!(stdout, "{s}")?)
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
             },
         )
         .unwrap();
@@ -1185,9 +1189,13 @@ mod tests {
                 delivered = text.to_string();
                 Ok(())
             },
-            |s| {
+            |result| {
                 events.borrow_mut().push("json");
-                Ok(writeln!(stdout, "{s}")?)
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
             },
         )
         .unwrap();
@@ -1231,9 +1239,13 @@ mod tests {
                 delivered = text.to_string();
                 Ok(())
             },
-            |s| {
+            |result| {
                 events.borrow_mut().push("json");
-                Ok(writeln!(stdout, "{s}")?)
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
             },
         )
         .unwrap_err();

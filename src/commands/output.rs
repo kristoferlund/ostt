@@ -96,19 +96,24 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn reject_picker_for_json(json: bool, process: Option<&str>) -> anyhow::Result<()> {
-    if json && process == Some("") {
-        return Err(crate::error::InvalidArguments::usage(
-            "Cannot combine --format json with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
-        )
+/// Rejects the interactive action picker when `json_flag` (e.g. `--format
+/// json`) asks for JSON output.
+pub(crate) fn reject_picker_for_json(
+    json_flag: Option<&str>,
+    process: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(flag) = json_flag.filter(|_| process == Some("")) {
+        return Err(crate::error::InvalidArguments::usage(format!(
+            "Cannot combine {flag} with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'."
+        ))
         .into());
     }
     Ok(())
 }
 
-pub(crate) fn write_json_stdout(serialized: &str) -> anyhow::Result<()> {
+pub(crate) fn write_json_stdout(result: &TranscriptionResult) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{serialized}")?;
+    writeln!(stdout, "{}", serde_json::to_string_pretty(result)?)?;
     Ok(())
 }
 
@@ -135,13 +140,13 @@ pub(crate) fn deliver_transcription_result_with_json_writer(
     json: bool,
     has_explicit_target: bool,
     deliver_text: impl FnOnce(&str) -> anyhow::Result<()>,
-    write_json: impl FnOnce(&str) -> anyhow::Result<()>,
+    write_json: impl FnOnce(&TranscriptionResult) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     if !json || has_explicit_target {
         deliver_text(&result.text)?;
     }
     if json {
-        write_json(&serde_json::to_string_pretty(&result)?)?;
+        write_json(&result)?;
     }
     outcome.into_result()
 }
@@ -271,7 +276,13 @@ mod tests {
                 text_delivered = true;
                 Ok(())
             },
-            |s| Ok(writeln!(stdout, "{s}")?),
+            |result| {
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
+            },
         )
         .unwrap();
 
@@ -320,7 +331,13 @@ mod tests {
                 delivered = text.to_string();
                 Ok(())
             },
-            |s| Ok(writeln!(stdout, "{s}")?),
+            |result| {
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
+            },
         )
         .unwrap();
 
@@ -358,7 +375,13 @@ mod tests {
                 delivered = text.to_string();
                 Ok(())
             },
-            |s| Ok(writeln!(stdout, "{s}")?),
+            |result| {
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
+            },
         )
         .unwrap_err();
 
@@ -389,7 +412,13 @@ mod tests {
             true,
             true,
             |_| Err(anyhow::anyhow!("disk full")),
-            |s| Ok(writeln!(stdout, "{s}")?),
+            |result| {
+                Ok(writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(result)?
+                )?)
+            },
         )
         .unwrap_err();
 

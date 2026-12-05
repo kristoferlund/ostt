@@ -12,17 +12,17 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::UnixStream;
 use tokio::time::{sleep, timeout};
 
-use crate::transcription::engine::LocalTranscriptionConfig;
+use crate::transcription::daemon::{error_kind, DaemonStreamEvent, MAX_REQUEST_FRAME_BYTES};
+use crate::transcription::engine::{LocalTranscriptionConfig, PartialTranscript, StreamEvents};
 
 use super::local_models::{daemon_pid_path, daemon_socket_path};
 
 /// Upper bound on a daemon response frame (16 MiB).
 const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
-/// Upper bound on an outgoing PCM audio frame (matches daemon's 1 MiB limit).
-const MAX_STREAM_AUDIO_FRAME_BYTES: usize = 1024 * 1024;
 
 // ── Protocol types ────────────────────────────────────────────────────────────
 
@@ -42,20 +42,30 @@ enum Request<'a> {
     Shutdown,
 }
 
-/// Distinguishes transport/model-mismatch errors (safe to fall back in-process)
-/// from actual daemon inference failures or timeouts (should surface directly).
-pub enum DaemonTranscriptionError {
+/// Why the daemon did not serve a request. `Unavailable` and `ModelMismatch`
+/// are safe to retry in-process; the others must surface, since running the
+/// request in-process as well would load a second copy of the model.
+pub enum DaemonError {
     Unavailable(anyhow::Error),
     ModelMismatch(String),
+    /// The model is in use by a stream, or a stream asked while it was in use.
+    Busy(String),
+    StreamingNotSupported(String),
     Failed(anyhow::Error),
 }
 
-/// Result of attempting to open a streaming session on the running daemon.
-pub(crate) enum DaemonStreamStartError {
-    Unavailable(anyhow::Error),
-    ModelMismatch(String),
-    StreamingNotSupported(String),
-    Failed(anyhow::Error),
+impl DaemonError {
+    fn refused(resp: Response) -> Self {
+        let message = resp.error.unwrap_or_else(|| "daemon error".into());
+        match resp.error_kind.as_deref() {
+            Some(error_kind::BUSY) => Self::Busy(message),
+            Some(error_kind::MODEL_MISMATCH) => Self::ModelMismatch(message),
+            Some(error_kind::STREAMING_NOT_SUPPORTED) => Self::StreamingNotSupported(message),
+            // Daemons from before `error_kind` mark a mismatch only in the message.
+            None if message.starts_with("model mismatch:") => Self::ModelMismatch(message),
+            _ => Self::Failed(anyhow!(message)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -75,24 +85,9 @@ struct Response {
     error_kind: Option<String>,
 }
 
-/// Open full-duplex streaming connection to a running local daemon.
-pub(crate) struct DaemonStreamClient {
-    stream: UnixStream,
-}
-
+/// The audio side of a streaming session on the daemon.
 pub(crate) struct DaemonStreamWriter {
-    writer: tokio::net::unix::OwnedWriteHalf,
-}
-
-pub(crate) struct DaemonStreamReader {
-    reader: tokio::net::unix::OwnedReadHalf,
-}
-
-impl DaemonStreamClient {
-    pub(crate) fn into_split(self) -> (DaemonStreamReader, DaemonStreamWriter) {
-        let (reader, writer) = self.stream.into_split();
-        (DaemonStreamReader { reader }, DaemonStreamWriter { writer })
-    }
+    writer: OwnedWriteHalf,
 }
 
 impl DaemonStreamWriter {
@@ -100,15 +95,9 @@ impl DaemonStreamWriter {
         if raw_s16le.is_empty() {
             return Ok(());
         }
-        if !raw_s16le.len().is_multiple_of(2) {
+        if !raw_s16le.len().is_multiple_of(2) || raw_s16le.len() > MAX_REQUEST_FRAME_BYTES {
             anyhow::bail!(
-                "PCM chunk length ({}) must be a multiple of 2 bytes",
-                raw_s16le.len()
-            );
-        }
-        if raw_s16le.len() > MAX_STREAM_AUDIO_FRAME_BYTES {
-            anyhow::bail!(
-                "PCM chunk exceeds maximum frame size ({} > {MAX_STREAM_AUDIO_FRAME_BYTES} bytes)",
+                "PCM chunk of {} bytes is not an even number of bytes up to {MAX_REQUEST_FRAME_BYTES}",
                 raw_s16le.len()
             );
         }
@@ -125,25 +114,61 @@ impl DaemonStreamWriter {
     }
 }
 
-impl DaemonStreamReader {
-    pub(crate) async fn next_event(
-        &mut self,
-    ) -> anyhow::Result<Option<super::daemon::DaemonStreamEvent>> {
-        let mut len_buf = [0u8; 4];
-        match self.reader.read_exact(&mut len_buf).await {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => return Err(err.into()),
-        }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len > MAX_RESPONSE_FRAME_BYTES {
-            anyhow::bail!("daemon stream event frame too large: {len} bytes");
-        }
-        let mut buf = vec![0u8; len];
-        self.reader.read_exact(&mut buf).await?;
-        let event = serde_json::from_slice(&buf)?;
-        Ok(Some(event))
+/// Reads the daemon's stream events into [`StreamEvents`] as they arrive, so
+/// the daemon never waits on a slow reader of the events.
+fn spawn_event_reader(mut reader: OwnedReadHalf) -> StreamEvents {
+    let (partial_tx, partial) = tokio::sync::watch::channel(PartialTranscript::default());
+    let (done_tx, done) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = loop {
+            match next_stream_event(&mut reader).await {
+                Ok(Some(DaemonStreamEvent::Partial {
+                    committed,
+                    tentative,
+                })) => {
+                    partial_tx.send_replace(PartialTranscript {
+                        committed,
+                        tentative,
+                    });
+                }
+                Ok(Some(DaemonStreamEvent::Final { text })) => break Ok(text),
+                Ok(Some(DaemonStreamEvent::Error {
+                    error_kind: kind,
+                    error,
+                })) => {
+                    break Err(
+                        if kind.as_deref() == Some(error_kind::STREAMING_NOT_SUPPORTED) {
+                            crate::error::StreamingNotSupported(error).into()
+                        } else {
+                            anyhow!(error)
+                        },
+                    );
+                }
+                Ok(None) => break Err(anyhow!("daemon closed the stream before the final result")),
+                Err(err) => break Err(err.context("failed reading a stream event from the daemon")),
+            }
+        };
+        let _ = done_tx.send(result);
+    });
+    StreamEvents { partial, done }
+}
+
+async fn next_stream_event(
+    reader: &mut OwnedReadHalf,
+) -> anyhow::Result<Option<DaemonStreamEvent>> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err.into()),
     }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_RESPONSE_FRAME_BYTES {
+        anyhow::bail!("daemon stream event frame too large: {len} bytes");
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(Some(serde_json::from_slice(&buf)?))
 }
 
 // ── Public types ──────────────────────────────────────────────────────────────
@@ -218,37 +243,28 @@ pub async fn ensure_daemon(model_id: &str, idle_timeout_secs: Option<u64>) -> an
 
 /// Opens a streaming session on the running daemon.
 ///
-/// Validates model ID and streaming capability during the handshake so callers
-/// receive `StreamingNotSupported` immediately before reading stdin, and fall
-/// back in-process if no daemon is running or an older daemon does not support
-/// `stream_begin`.
+/// The daemon answers at once, so the caller learns before reading any audio
+/// that the model does not stream or is busy. An older daemon without
+/// `stream_begin` closes the connection, which reads as `Unavailable`.
 pub(crate) async fn start_daemon_stream(
     model_id: &str,
     config: &LocalTranscriptionConfig,
-) -> Result<DaemonStreamClient, DaemonStreamStartError> {
+) -> Result<(DaemonStreamWriter, StreamEvents), DaemonError> {
     let stream = UnixStream::connect(daemon_socket_path())
         .await
         .context("could not connect to daemon socket")
-        .map_err(DaemonStreamStartError::Unavailable)?;
+        .map_err(DaemonError::Unavailable)?;
     start_daemon_stream_on(stream, model_id, config).await
 }
 
 async fn start_daemon_stream_on(
-    stream: UnixStream,
-    model_id: &str,
-    config: &LocalTranscriptionConfig,
-) -> Result<DaemonStreamClient, DaemonStreamStartError> {
-    start_daemon_stream_with_timeout(stream, model_id, config, Duration::from_secs(10)).await
-}
-
-async fn start_daemon_stream_with_timeout(
     mut stream: UnixStream,
     model_id: &str,
     config: &LocalTranscriptionConfig,
-    handshake_timeout: Duration,
-) -> Result<DaemonStreamClient, DaemonStreamStartError> {
+) -> Result<(DaemonStreamWriter, StreamEvents), DaemonError> {
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     let resp = timeout(
-        handshake_timeout,
+        HANDSHAKE_TIMEOUT,
         send(
             &mut stream,
             &Request::StreamBegin {
@@ -259,30 +275,21 @@ async fn start_daemon_stream_with_timeout(
     )
     .await
     .map_err(|_| {
-        // A timeout means the daemon accepted the socket but is busy with
-        // another transcription — fail instead of loading a second model copy.
-        DaemonStreamStartError::Failed(anyhow!(
-            "daemon is busy; timed out waiting to start streaming session"
+        DaemonError::Failed(anyhow!(
+            "daemon did not answer the stream request within {}s",
+            HANDSHAKE_TIMEOUT.as_secs()
         ))
     })?
     .ok_or_else(|| {
-        DaemonStreamStartError::Unavailable(anyhow!(
+        DaemonError::Unavailable(anyhow!(
             "daemon closed connection on stream_begin (older daemon or unreachable)"
         ))
     })?;
-
-    if resp.ok {
-        return Ok(DaemonStreamClient { stream });
+    if !resp.ok {
+        return Err(DaemonError::refused(resp));
     }
-
-    let message = resp.error.unwrap_or_else(|| "daemon stream error".into());
-    if resp.error_kind.as_deref() == Some("streaming_not_supported") {
-        Err(DaemonStreamStartError::StreamingNotSupported(message))
-    } else if message.starts_with("model mismatch:") {
-        Err(DaemonStreamStartError::ModelMismatch(message))
-    } else {
-        Err(DaemonStreamStartError::Failed(anyhow!(message)))
-    }
+    let (reader, writer) = stream.into_split();
+    Ok((DaemonStreamWriter { writer }, spawn_event_reader(reader)))
 }
 
 /// Send a transcription request to a running daemon.
@@ -293,16 +300,15 @@ pub async fn request_transcription(
     model_id: &str,
     audio_path: &Path,
     config: &LocalTranscriptionConfig,
-) -> Result<String, DaemonTranscriptionError> {
-    let resolved_path =
-        resolve_daemon_audio_path(audio_path).map_err(DaemonTranscriptionError::Failed)?;
-    let audio_path_str = resolved_path.to_str().ok_or_else(|| {
-        DaemonTranscriptionError::Failed(anyhow!("audio path is not valid UTF-8"))
-    })?;
+) -> Result<String, DaemonError> {
+    let resolved_path = resolve_daemon_audio_path(audio_path).map_err(DaemonError::Failed)?;
+    let audio_path_str = resolved_path
+        .to_str()
+        .ok_or_else(|| DaemonError::Failed(anyhow!("audio path is not valid UTF-8")))?;
     let mut stream = UnixStream::connect(daemon_socket_path())
         .await
         .context("could not connect to daemon socket")
-        .map_err(DaemonTranscriptionError::Unavailable)?;
+        .map_err(DaemonError::Unavailable)?;
     let limit = transcription_timeout(&resolved_path);
     let resp = timeout(
         limit,
@@ -317,23 +323,16 @@ pub async fn request_transcription(
     )
     .await
     .map_err(|_| {
-        DaemonTranscriptionError::Failed(anyhow!(
+        DaemonError::Failed(anyhow!(
             "daemon transcription timed out after {}s",
             limit.as_secs()
         ))
     })?
-    .ok_or_else(|| {
-        DaemonTranscriptionError::Unavailable(anyhow!("daemon closed connection unexpectedly"))
-    })?;
+    .ok_or_else(|| DaemonError::Unavailable(anyhow!("daemon closed connection unexpectedly")))?;
     if resp.ok {
         Ok(resp.text.unwrap_or_default())
     } else {
-        let message = resp.error.unwrap_or_else(|| "daemon error".into());
-        if message.starts_with("model mismatch:") {
-            Err(DaemonTranscriptionError::ModelMismatch(message))
-        } else {
-            Err(DaemonTranscriptionError::Failed(anyhow!(message)))
-        }
+        Err(DaemonError::refused(resp))
     }
 }
 
@@ -520,58 +519,110 @@ mod tests {
         assert!(resolved_missing.ends_with("nonexistent-ostt-clip.wav"));
     }
 
+    /// Answers one request on `server` with `resp`.
+    async fn answer(mut server: UnixStream, resp: serde_json::Value) {
+        let mut len_buf = [0u8; 4];
+        server.read_exact(&mut len_buf).await.unwrap();
+        let mut req = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        server.read_exact(&mut req).await.unwrap();
+        let payload = serde_json::to_vec(&resp).unwrap();
+        server
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        server.write_all(&payload).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn start_daemon_stream_maps_handshake_responses_and_older_daemon_disconnect() {
-        // 1. Older daemon closes connection on unknown `stream_begin` -> Unavailable (safe fallback).
+    async fn start_daemon_stream_falls_back_only_for_older_daemons_and_mismatches() {
+        let config = LocalTranscriptionConfig::default();
+
+        // An older daemon closes the connection on the unknown `stream_begin`.
         let (client, server) = UnixStream::pair().unwrap();
         drop(server);
-        let err = start_daemon_stream_on(client, "m", &LocalTranscriptionConfig::default())
-            .await
-            .err()
-            .expect("expected error");
-        assert!(matches!(err, DaemonStreamStartError::Unavailable(_)));
+        let err = start_daemon_stream_on(client, "m", &config).await.err();
+        assert!(matches!(err, Some(DaemonError::Unavailable(_))));
 
-        // 2. Daemon reports `streaming_not_supported` -> surfaces directly without fallback.
+        let cases = [
+            (
+                serde_json::json!({"ok": false, "error_kind": "streaming_not_supported", "error": "no"}),
+                "streaming_not_supported",
+            ),
+            // A busy daemon must not lead to a second, in-process copy of the model.
+            (
+                serde_json::json!({"ok": false, "error_kind": "busy", "error": "busy"}),
+                "busy",
+            ),
+            (
+                serde_json::json!({"ok": false, "error_kind": "model_mismatch", "error": "x"}),
+                "model_mismatch",
+            ),
+            // Daemons from before `error_kind` mark a mismatch in the message only.
+            (
+                serde_json::json!({"ok": false, "error": "model mismatch: daemon has 'a', requested 'b'"}),
+                "model_mismatch",
+            ),
+            (serde_json::json!({"ok": false, "error": "boom"}), "failed"),
+        ];
+        for (resp, expected) in cases {
+            let (client, server) = UnixStream::pair().unwrap();
+            let responder = tokio::spawn(answer(server, resp));
+            let err = start_daemon_stream_on(client, "m", &config).await.err();
+            responder.await.unwrap();
+            let kind = match err {
+                Some(DaemonError::StreamingNotSupported(_)) => "streaming_not_supported",
+                Some(DaemonError::Busy(_)) => "busy",
+                Some(DaemonError::ModelMismatch(_)) => "model_mismatch",
+                Some(DaemonError::Failed(_)) => "failed",
+                Some(DaemonError::Unavailable(_)) => "unavailable",
+                None => "ok",
+            };
+            assert_eq!(kind, expected);
+        }
+    }
+
+    /// Partials that arrive faster than the reader takes them are replaced by
+    /// newer ones, so the daemon never waits on the reader; the final result
+    /// still arrives.
+    #[tokio::test]
+    async fn stream_events_coalesce_partials_and_always_deliver_the_final() {
         let (client, mut server) = UnixStream::pair().unwrap();
-        let responder = tokio::spawn(async move {
-            let mut len_buf = [0u8; 4];
-            server.read_exact(&mut len_buf).await.unwrap();
-            let len = u32::from_le_bytes(len_buf) as usize;
-            let mut req = vec![0u8; len];
-            server.read_exact(&mut req).await.unwrap();
-            let resp = serde_json::json!({
-                "ok": false,
-                "error_kind": "streaming_not_supported",
-                "error": "Model 'whisper/base' does not support streaming."
-            });
-            let payload = serde_json::to_vec(&resp).unwrap();
+        let (reader, _writer) = client.into_split();
+        let mut events = spawn_event_reader(reader);
+        for i in 1..=500 {
+            let event = DaemonStreamEvent::Partial {
+                committed: format!("word {i}"),
+                tentative: String::new(),
+            };
+            let payload = serde_json::to_vec(&event).unwrap();
             server
                 .write_all(&(payload.len() as u32).to_le_bytes())
                 .await
                 .unwrap();
             server.write_all(&payload).await.unwrap();
-        });
-        let err = start_daemon_stream_on(client, "base", &LocalTranscriptionConfig::default())
+        }
+        let payload = serde_json::to_vec(&DaemonStreamEvent::Final {
+            text: "done".into(),
+        })
+        .unwrap();
+        server
+            .write_all(&(payload.len() as u32).to_le_bytes())
             .await
-            .err()
-            .expect("expected streaming_not_supported");
-        responder.await.unwrap();
-        assert!(matches!(
-            err,
-            DaemonStreamStartError::StreamingNotSupported(_)
-        ));
+            .unwrap();
+        server.write_all(&payload).await.unwrap();
 
-        // 3. Busy daemon timing out on handshake -> Failed (must NOT fall back and double-load VRAM).
-        let (client, _server) = UnixStream::pair().unwrap();
-        let err = start_daemon_stream_with_timeout(
-            client,
-            "m",
-            &LocalTranscriptionConfig::default(),
-            Duration::from_millis(20),
-        )
-        .await
-        .err()
-        .expect("expected timeout error");
-        assert!(matches!(err, DaemonStreamStartError::Failed(_)));
+        // Give the reader time to take every event before looking at any.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut partials = Vec::new();
+        loop {
+            match events.next().await {
+                crate::transcription::engine::StreamEvent::Partial(p) => partials.push(p.committed),
+                crate::transcription::engine::StreamEvent::Done(result) => {
+                    assert_eq!(result.unwrap(), "done");
+                    break;
+                }
+            }
+        }
+        assert_eq!(partials, ["word 500"]);
     }
 }

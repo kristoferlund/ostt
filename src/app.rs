@@ -257,11 +257,13 @@ enum Commands {
         #[arg(
             long,
             value_name = "HZ",
+            requires = "input_format",
             value_parser = parse_sample_rate
         )]
         sample_rate: Option<u32>,
 
-        /// Stream partial and final results incrementally from 16 kHz mono s16le PCM on stdin
+        /// Transcribe 16 kHz mono s16le PCM from stdin as it arrives, printing
+        /// partial and final results as JSON lines (requires `-` and `--format jsonl`)
         #[arg(long)]
         stream: bool,
 
@@ -291,8 +293,13 @@ enum Commands {
         #[arg(short = 'm', long = "model", value_name = "PROVIDER/MODEL")]
         model: Option<String>,
 
-        /// Output format (`jsonl` requires `--stream`)
-        #[arg(long, value_enum, default_value_t = commands::transcribe::TranscribeFormat::Text)]
+        /// Output format (`jsonl` is the output of `--stream`)
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = commands::transcribe::TranscribeFormat::Text,
+            requires_if("jsonl", "stream")
+        )]
         format: commands::transcribe::TranscribeFormat,
     },
 
@@ -818,14 +825,7 @@ fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Erro
         ),
         Some(Commands::Transcribe {
             format, process, ..
-        }) => (
-            match format {
-                commands::transcribe::TranscribeFormat::Json => Some("--format json"),
-                commands::transcribe::TranscribeFormat::Jsonl => Some("--format jsonl"),
-                commands::transcribe::TranscribeFormat::Text => None,
-            },
-            process.as_deref(),
-        ),
+        }) => (format.json_flag(), process.as_deref()),
         _ => (None, None),
     };
 
@@ -840,54 +840,43 @@ fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Erro
 
     if let Some(Commands::Transcribe {
         file,
-        input_format,
         sample_rate,
         stream,
         format,
         ..
     }) = &cli.command
     {
-        if file == std::path::Path::new("-") && process == Some("") {
+        let from_stdin = file == std::path::Path::new("-");
+        if from_stdin && process == Some("") {
             return Err(Cli::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
                 "Cannot combine stdin audio ('-') with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
             ));
         }
-        if sample_rate.is_some() && input_format.is_none() && !stream {
-            return Err(Cli::command().error(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "--sample-rate requires --input-format or --stream.",
-            ));
-        }
         if *stream {
-            if file != std::path::Path::new("-") {
+            if !from_stdin {
                 return Err(Cli::command().error(
                     clap::error::ErrorKind::ArgumentConflict,
-                    "--stream requires stdin ('-') as input.",
+                    "--stream reads audio from stdin; pass '-' as the file.",
                 ));
             }
-            if format.is_json() {
+            if *format != commands::transcribe::TranscribeFormat::Jsonl {
                 return Err(Cli::command().error(
-                    clap::error::ErrorKind::ArgumentConflict,
-                    "Cannot combine --stream with --format json; use --format jsonl or --format text.",
+                    clap::error::ErrorKind::MissingRequiredArgument,
+                    "--stream requires --format jsonl.",
                 ));
             }
-            if let Some(rate) = *sample_rate {
-                if rate != commands::transcribe::DEFAULT_PCM_SAMPLE_RATE {
-                    return Err(Cli::command().error(
-                        clap::error::ErrorKind::InvalidValue,
-                        format!(
-                            "Streaming requires {} Hz mono s16le PCM (got {rate} Hz).",
-                            commands::transcribe::DEFAULT_PCM_SAMPLE_RATE
-                        ),
-                    ));
-                }
+            if let Some(rate) =
+                sample_rate.filter(|rate| *rate != commands::transcribe::DEFAULT_PCM_SAMPLE_RATE)
+            {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!(
+                        "Streaming requires {} Hz mono s16le PCM (got {rate} Hz).",
+                        commands::transcribe::DEFAULT_PCM_SAMPLE_RATE
+                    ),
+                ));
             }
-        } else if format.is_jsonl() {
-            return Err(Cli::command().error(
-                clap::error::ErrorKind::ArgumentConflict,
-                "--format jsonl requires --stream.",
-            ));
         }
     }
 
@@ -948,7 +937,7 @@ fn cli_uses_json_inner(cli: &Cli, inspect_launch: bool) -> bool {
             format.is_json() || cli.format.is_some_and(OutputFormat::is_json)
         }
         Some(Commands::Transcribe { format, .. }) => {
-            format.uses_json_errors() || cli.format.is_some_and(OutputFormat::is_json)
+            format.json_flag().is_some() || cli.format.is_some_and(OutputFormat::is_json)
         }
         Some(Commands::Model { command }) => {
             cli.format.is_some_and(OutputFormat::is_json)
@@ -2211,10 +2200,10 @@ mod tests {
             _ => panic!("expected transcribe command"),
         }
 
-        // `--sample-rate` requires `--input-format` or `--stream`.
-        let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "--sample-rate", "16000"])
-            .expect("parse cli");
-        assert!(validate_cli(&cli).is_err());
+        // `--sample-rate` requires `--input-format`.
+        assert!(
+            Cli::try_parse_from(["ostt", "transcribe", "-", "--sample-rate", "16000"]).is_err()
+        );
         // `--sample-rate 0` and excessively high rates are rejected.
         assert!(Cli::try_parse_from([
             "ostt",
@@ -2241,72 +2230,5 @@ mod tests {
         // Interactive action picker (`-p` with no action) is rejected with stdin.
         let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "-p"]).expect("parse cli");
         assert!(validate_cli(&cli).is_err());
-    }
-
-    #[test]
-    fn cli_transcribe_stream_flags_and_validation() {
-        let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "--stream", "--format", "jsonl"])
-            .expect("parse stream jsonl");
-        validate_cli(&cli).expect("stream jsonl is valid");
-        assert!(cli_uses_json(&cli));
-
-        let cli = Cli::try_parse_from([
-            "ostt",
-            "transcribe",
-            "-",
-            "--stream",
-            "--input-format",
-            "s16le",
-            "--sample-rate",
-            "16000",
-            "-p",
-            "clean",
-            "--format",
-            "jsonl",
-        ])
-        .expect("parse stream with explicit s16le/16000/process");
-        validate_cli(&cli).expect("valid stream invocation");
-
-        let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "--stream", "--format", "text"])
-            .expect("parse stream text");
-        validate_cli(&cli).expect("stream text is valid");
-        assert!(!cli_uses_json(&cli));
-
-        for invalid in [
-            vec!["ostt", "transcribe", "clip.wav", "--format", "jsonl"],
-            vec!["ostt", "transcribe", "-", "--format", "jsonl"],
-            vec![
-                "ostt",
-                "transcribe",
-                "clip.wav",
-                "--stream",
-                "--format",
-                "jsonl",
-            ],
-            vec!["ostt", "transcribe", "-", "--stream", "--format", "json"],
-            vec![
-                "ostt",
-                "transcribe",
-                "-",
-                "--stream",
-                "--sample-rate",
-                "48000",
-                "--format",
-                "jsonl",
-            ],
-            vec![
-                "ostt",
-                "transcribe",
-                "-",
-                "--stream",
-                "-p",
-                "--format",
-                "jsonl",
-            ],
-        ] {
-            let cli = Cli::try_parse_from(&invalid).expect("parse cli");
-            let err = validate_cli(&cli).expect_err(&format!("expected error for {invalid:?}"));
-            assert_eq!(err.exit_code(), 2, "expected exit 2 for {invalid:?}");
-        }
     }
 }

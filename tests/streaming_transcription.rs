@@ -4,32 +4,71 @@
 mod unix_tests {
     use serde_json::Value;
     use std::collections::BTreeSet;
-    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output, Stdio};
+    use std::process::{Child, Command, ExitStatus, Output, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{UnixListener, UnixStream};
+
+    const STREAM_ARGS: [&str; 5] = ["transcribe", "-", "--stream", "--format", "jsonl"];
 
     #[derive(Clone)]
     enum MockDaemonMode {
+        /// Sends the next of `partials` after each audio frame, the rest after
+        /// the end of audio, then `final_text` once `final_delay` has passed.
         Stream {
             partials: Vec<(String, String)>,
             final_text: String,
+            final_delay: Duration,
         },
-        /// Emits a unique partial (`chunk-1`, `chunk-2`, ...) for every PCM
-        /// frame received, independent of OS pipe chunking (`PIPE_BUF`).
+        /// Sends a partial (`chunk-1`, `chunk-2`, ...) for every audio frame.
         PartialPerChunk,
+        /// After the end of audio, sends many large partials, then the final.
+        Flood,
+        /// Never sends a final, and keeps the connection open.
+        NoFinal,
         ErrorAfterFirstChunk(String),
-        StreamingNotSupported,
+        /// Refuses `stream_begin` with this `error_kind`.
+        Refuse(&'static str),
         OlderDaemonDisconnect,
+    }
+
+    impl MockDaemonMode {
+        fn stream(partials: &[(&str, &str)], final_text: &str) -> Self {
+            Self::Stream {
+                partials: partials
+                    .iter()
+                    .map(|(c, t)| ((*c).to_string(), (*t).to_string()))
+                    .collect(),
+                final_text: final_text.to_string(),
+                final_delay: Duration::ZERO,
+            }
+        }
     }
 
     #[derive(Debug, Default)]
     struct RecordedDaemonState {
         pcm_streams: Vec<Vec<u8>>,
         stream_begin_configs: Vec<Value>,
+    }
+
+    type SharedDaemonState = Arc<Mutex<RecordedDaemonState>>;
+
+    struct MockDaemon {
+        handle: tokio::task::JoinHandle<()>,
+        recorded: SharedDaemonState,
+        /// Set once the daemon has sent every event of a `Flood`.
+        flood_sent: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockDaemon {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
     }
 
     struct TestEnv {
@@ -153,7 +192,11 @@ command = "echo 'action failed' >&2; exit 1"
             .expect("history row")
         }
 
-        fn base_command(&self, args: &[&str]) -> Command {
+        fn mock_daemon(&self, mode: MockDaemonMode) -> MockDaemon {
+            spawn_mock_daemon(&self.socket_path(), "stream-mock", mode)
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_ostt"));
             cmd.args(args)
                 .env("HOME", self.root.path())
@@ -168,244 +211,222 @@ command = "echo 'action failed' >&2; exit 1"
             cmd
         }
 
-        async fn run(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
-            let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-            let stdin_bytes = stdin_bytes.map(|b| b.to_vec());
-            let mut cmd = self.base_command(&args.iter().map(String::as_str).collect::<Vec<_>>());
+        /// Starts ostt with stdin open for the test to write to.
+        fn spawn(&self, args: &[&str]) -> Child {
+            let mut cmd = self.command(args);
+            cmd.stdin(Stdio::piped());
+            cmd.spawn().unwrap()
+        }
 
+        /// Runs ostt to completion with `stdin_bytes` on stdin.
+        async fn run(&self, args: &[&str], stdin_bytes: &[u8]) -> Output {
+            let mut child = self.spawn(args);
+            let stdin_bytes = stdin_bytes.to_vec();
             tokio::task::spawn_blocking(move || {
-                if let Some(bytes) = stdin_bytes {
-                    cmd.stdin(Stdio::piped());
-                    let mut child = cmd.spawn().unwrap();
-                    {
-                        let mut stdin = child.stdin.take().unwrap();
-                        if let Err(err) = stdin.write_all(&bytes) {
-                            assert_eq!(
-                                err.kind(),
-                                ErrorKind::BrokenPipe,
-                                "unexpected error writing stdin: {err}"
-                            );
-                        }
-                    }
-                    child.wait_with_output().unwrap()
-                } else {
-                    cmd.stdin(Stdio::null());
-                    cmd.output().unwrap()
+                if let Err(err) = child.stdin.take().unwrap().write_all(&stdin_bytes) {
+                    assert_eq!(err.kind(), ErrorKind::BrokenPipe, "writing stdin: {err}");
                 }
+                child.wait_with_output().unwrap()
             })
             .await
             .unwrap()
         }
     }
 
-    async fn read_frame(stream: &mut tokio::net::UnixStream) -> Option<Vec<u8>> {
+    /// Reads one audio frame: `None` at EOF, `Some(None)` at the end of audio.
+    async fn read_pcm_frame(stream: &mut UnixStream) -> Option<Option<Vec<u8>>> {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await.ok()?;
         let len = u32::from_le_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await.ok()?;
-        Some(buf)
+        if len == 0 {
+            return Some(None);
+        }
+        let mut chunk = vec![0u8; len];
+        stream.read_exact(&mut chunk).await.ok()?;
+        Some(Some(chunk))
     }
 
-    async fn write_json_frame(stream: &mut tokio::net::UnixStream, value: &Value) {
+    async fn read_json_frame(stream: &mut UnixStream) -> Option<Value> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let mut buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        stream.read_exact(&mut buf).await.ok()?;
+        serde_json::from_slice(&buf).ok()
+    }
+
+    async fn write_json_frame(stream: &mut UnixStream, value: &Value) {
         let payload = serde_json::to_vec(value).unwrap();
-        let len = payload.len() as u32;
-        let _ = stream.write_all(&len.to_le_bytes()).await;
+        let _ = stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .await;
         let _ = stream.write_all(&payload).await;
         let _ = stream.flush().await;
     }
 
-    type SharedDaemonState = Arc<Mutex<RecordedDaemonState>>;
+    fn partial(committed: &str, tentative: &str) -> Value {
+        serde_json::json!({"type": "partial", "committed": committed, "tentative": tentative})
+    }
 
-    fn spawn_mock_daemon(
-        socket_path: &Path,
-        model_id: &str,
-        mode: MockDaemonMode,
-    ) -> (tokio::task::JoinHandle<()>, SharedDaemonState) {
+    fn spawn_mock_daemon(socket_path: &Path, model_id: &str, mode: MockDaemonMode) -> MockDaemon {
         let _ = std::fs::remove_file(socket_path);
         let listener = UnixListener::bind(socket_path).unwrap();
         let model_id = model_id.to_string();
-        let recorded: SharedDaemonState = Arc::new(Mutex::new(RecordedDaemonState::default()));
-        let recorded_clone = Arc::clone(&recorded);
+        let recorded: SharedDaemonState = Arc::default();
+        let flood_sent = Arc::new(AtomicBool::new(false));
+        let (state, flood) = (Arc::clone(&recorded), Arc::clone(&flood_sent));
 
         let handle = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let model_id = model_id.clone();
-                let mode = mode.clone();
-                let recorded = Arc::clone(&recorded_clone);
-                tokio::spawn(async move {
-                    let Some(req_bytes) = read_frame(&mut stream).await else {
-                        return;
-                    };
-                    let req: Value = serde_json::from_slice(&req_bytes).unwrap();
-                    match req["type"].as_str() {
-                        Some("ping") => {
-                            write_json_frame(
-                                &mut stream,
-                                &serde_json::json!({
-                                    "ok": true,
-                                    "model_id": model_id,
-                                    "backend": "CPU",
-                                    "device": "Mock"
-                                }),
-                            )
-                            .await;
-                        }
-                        Some("stream_begin") => {
-                            recorded
-                                .lock()
-                                .unwrap()
-                                .stream_begin_configs
-                                .push(req["config"].clone());
-                            match mode {
-                                MockDaemonMode::OlderDaemonDisconnect => {}
-                                MockDaemonMode::StreamingNotSupported => {
-                                    write_json_frame(
-                                        &mut stream,
-                                        &serde_json::json!({
-                                            "ok": false,
-                                            "model_id": model_id,
-                                            "error_kind": "streaming_not_supported",
-                                            "error": format!("Model '{model_id}' does not support streaming transcription.")
-                                        }),
-                                    )
-                                    .await;
-                                }
-                                MockDaemonMode::ErrorAfterFirstChunk(msg) => {
-                                    write_json_frame(
-                                        &mut stream,
-                                        &serde_json::json!({"ok": true, "model_id": model_id}),
-                                    )
-                                    .await;
-                                    let mut len_buf = [0u8; 4];
-                                    if stream.read_exact(&mut len_buf).await.is_ok() {
-                                        let len = u32::from_le_bytes(len_buf) as usize;
-                                        if len > 0 {
-                                            let mut chunk = vec![0u8; len];
-                                            let _ = stream.read_exact(&mut chunk).await;
-                                        }
-                                    }
-                                    write_json_frame(
-                                        &mut stream,
-                                        &serde_json::json!({
-                                            "type": "error",
-                                            "error": msg
-                                        }),
-                                    )
-                                    .await;
-                                }
-                                MockDaemonMode::PartialPerChunk => {
-                                    write_json_frame(
-                                        &mut stream,
-                                        &serde_json::json!({
-                                            "ok": true,
-                                            "model_id": model_id
-                                        }),
-                                    )
-                                    .await;
-
-                                    let mut chunk_idx = 0usize;
-                                    loop {
-                                        let mut len_buf = [0u8; 4];
-                                        if stream.read_exact(&mut len_buf).await.is_err() {
-                                            break;
-                                        }
-                                        let len = u32::from_le_bytes(len_buf) as usize;
-                                        if len == 0 {
-                                            break;
-                                        }
-                                        let mut chunk = vec![0u8; len];
-                                        if stream.read_exact(&mut chunk).await.is_err() {
-                                            break;
-                                        }
-                                        chunk_idx += 1;
-                                        write_json_frame(
-                                            &mut stream,
-                                            &serde_json::json!({
-                                                "type": "partial",
-                                                "committed": format!("chunk-{chunk_idx}"),
-                                                "tentative": ""
-                                            }),
-                                        )
-                                        .await;
-                                    }
-                                }
-                                MockDaemonMode::Stream {
-                                    partials,
-                                    final_text,
-                                } => {
-                                    write_json_frame(
-                                        &mut stream,
-                                        &serde_json::json!({
-                                            "ok": true,
-                                            "model_id": model_id
-                                        }),
-                                    )
-                                    .await;
-
-                                    let mut pcm_all = Vec::new();
-                                    let mut partials_iter = partials.into_iter();
-                                    let mut saw_eof = false;
-                                    loop {
-                                        let mut len_buf = [0u8; 4];
-                                        if stream.read_exact(&mut len_buf).await.is_err() {
-                                            break;
-                                        }
-                                        let len = u32::from_le_bytes(len_buf) as usize;
-                                        if len == 0 {
-                                            saw_eof = true;
-                                            break;
-                                        }
-                                        let mut chunk = vec![0u8; len];
-                                        if stream.read_exact(&mut chunk).await.is_err() {
-                                            break;
-                                        }
-                                        pcm_all.extend_from_slice(&chunk);
-                                        if let Some((committed, tentative)) = partials_iter.next() {
-                                            write_json_frame(
-                                                &mut stream,
-                                                &serde_json::json!({
-                                                    "type": "partial",
-                                                    "committed": committed,
-                                                    "tentative": tentative
-                                                }),
-                                            )
-                                            .await;
-                                        }
-                                    }
-
-                                    if saw_eof {
-                                        for (committed, tentative) in partials_iter {
-                                            write_json_frame(
-                                                &mut stream,
-                                                &serde_json::json!({
-                                                    "type": "partial",
-                                                    "committed": committed,
-                                                    "tentative": tentative
-                                                }),
-                                            )
-                                            .await;
-                                        }
-                                        recorded.lock().unwrap().pcm_streams.push(pcm_all);
-                                        write_json_frame(
-                                            &mut stream,
-                                            &serde_json::json!({
-                                                "type": "final",
-                                                "text": final_text
-                                            }),
-                                        )
-                                        .await;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                });
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve_connection(
+                    stream,
+                    model_id.clone(),
+                    mode.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&flood),
+                ));
             }
         });
+        MockDaemon {
+            handle,
+            recorded,
+            flood_sent,
+        }
+    }
 
-        (handle, recorded)
+    async fn serve_connection(
+        mut stream: UnixStream,
+        model_id: String,
+        mode: MockDaemonMode,
+        recorded: SharedDaemonState,
+        flood_sent: Arc<AtomicBool>,
+    ) {
+        let Some(req) = read_json_frame(&mut stream).await else {
+            return;
+        };
+        match req["type"].as_str() {
+            Some("ping") => {
+                let pong = serde_json::json!({"ok": true, "model_id": model_id, "backend": "CPU", "device": "Mock"});
+                write_json_frame(&mut stream, &pong).await;
+                return;
+            }
+            Some("stream_begin") => {}
+            _ => return,
+        }
+        recorded
+            .lock()
+            .unwrap()
+            .stream_begin_configs
+            .push(req["config"].clone());
+        match mode {
+            MockDaemonMode::OlderDaemonDisconnect => return,
+            MockDaemonMode::Refuse(kind) => {
+                let refusal = serde_json::json!({"ok": false, "error_kind": kind, "error": format!("mock daemon: {kind}")});
+                write_json_frame(&mut stream, &refusal).await;
+                return;
+            }
+            _ => write_json_frame(&mut stream, &serde_json::json!({"ok": true})).await,
+        }
+
+        match mode {
+            MockDaemonMode::Stream {
+                partials,
+                final_text,
+                final_delay,
+            } => {
+                let mut pcm = Vec::new();
+                let mut partials = partials.into_iter();
+                while let Some(frame) = read_pcm_frame(&mut stream).await {
+                    let Some(chunk) = frame else {
+                        for (c, t) in partials.by_ref() {
+                            write_json_frame(&mut stream, &partial(&c, &t)).await;
+                        }
+                        recorded.lock().unwrap().pcm_streams.push(pcm);
+                        tokio::time::sleep(final_delay).await;
+                        let fin = serde_json::json!({"type": "final", "text": final_text});
+                        write_json_frame(&mut stream, &fin).await;
+                        return;
+                    };
+                    pcm.extend_from_slice(&chunk);
+                    if let Some((c, t)) = partials.next() {
+                        write_json_frame(&mut stream, &partial(&c, &t)).await;
+                    }
+                }
+            }
+            MockDaemonMode::PartialPerChunk => {
+                let mut index = 0;
+                while let Some(Some(_)) = read_pcm_frame(&mut stream).await {
+                    index += 1;
+                    write_json_frame(&mut stream, &partial(&format!("chunk-{index}"), "")).await;
+                }
+            }
+            MockDaemonMode::Flood => {
+                while let Some(Some(_)) = read_pcm_frame(&mut stream).await {}
+                let words = "word ".repeat(800);
+                for index in 0..2_000 {
+                    write_json_frame(&mut stream, &partial(&format!("{index} {words}"), "")).await;
+                }
+                write_json_frame(
+                    &mut stream,
+                    &serde_json::json!({"type": "final", "text": "flooded"}),
+                )
+                .await;
+                flood_sent.store(true, Ordering::SeqCst);
+            }
+            MockDaemonMode::NoFinal => {
+                while let Some(Some(_)) = read_pcm_frame(&mut stream).await {}
+                // Keep the connection open, as a daemon still finishing would.
+                std::future::pending::<()>().await;
+            }
+            MockDaemonMode::ErrorAfterFirstChunk(message) => {
+                read_pcm_frame(&mut stream).await;
+                let error = serde_json::json!({"type": "error", "error": message});
+                write_json_frame(&mut stream, &error).await;
+            }
+            MockDaemonMode::Refuse(_) | MockDaemonMode::OlderDaemonDisconnect => unreachable!(),
+        }
+    }
+
+    fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
+        String::from_utf8(stdout.to_vec())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+            .collect()
+    }
+
+    /// Asserts that ostt exited with `code` and a JSON error of `kind` on
+    /// stderr, and returns the error object.
+    fn assert_json_error(output: &Output, code: i32, kind: &str) -> Value {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "stderr: {stderr}");
+        let error: Value = serde_json::from_str(&stderr)
+            .unwrap_or_else(|err| panic!("stderr is not one JSON object ({err}): {stderr}"));
+        assert_eq!(error["error"]["kind"], kind, "stderr: {stderr}");
+        error["error"].clone()
+    }
+
+    fn assert_success(output: &Output) {
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn wait_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ostt did not exit within {timeout:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     fn keys_of(value: &Value) -> BTreeSet<&str> {
@@ -418,576 +439,572 @@ command = "echo 'action failed' >&2; exit 1"
     }
 
     fn sample_pcm_bytes(num_samples: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(num_samples * 2);
-        for i in 0..num_samples {
-            let sample = ((i as i32 * 37) % 10_000 - 5_000) as i16;
-            out.extend_from_slice(&sample.to_le_bytes());
-        }
-        out
+        (0..num_samples)
+            .flat_map(|i| (((i as i32 * 37) % 10_000 - 5_000) as i16).to_le_bytes())
+            .collect()
+    }
+
+    const FINAL_KEYS: [&str; 9] = [
+        "event",
+        "text",
+        "raw_text",
+        "model",
+        "provider",
+        "model_id",
+        "history_id",
+        "process",
+        "timing",
+    ];
+
+    /// Splits stream output into its partials and its final, checking the
+    /// documented fields of every event.
+    fn split_events(lines: &[Value]) -> (Vec<(String, String)>, &Value) {
+        let (last, partials) = lines.split_last().expect("at least the final event");
+        assert_eq!(keys_of(last), FINAL_KEYS.into_iter().collect());
+        assert_eq!(last["event"], "final");
+        let partials: Vec<(String, String)> = partials
+            .iter()
+            .map(|line| {
+                assert_eq!(
+                    keys_of(line),
+                    ["event", "committed", "tentative"].into_iter().collect()
+                );
+                assert_eq!(line["event"], "partial");
+                (
+                    line["committed"].as_str().unwrap().to_string(),
+                    line["tentative"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        (partials, last)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn streaming_jsonl_emits_partials_and_workstream_a_final_with_replace_and_process() {
+    async fn stream_prints_partials_and_a_final_in_the_documented_shape() {
         let env = TestEnv::new();
-        let (daemon_handle, recorded) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::Stream {
-                partials: vec![
-                    ("hej".into(), " ostt".into()),
-                    // Duplicate snapshot must be deduplicated by the emitter.
-                    ("hej".into(), " ostt".into()),
-                    ("hej ostt".into(), " test".into()),
-                ],
-                final_text: "  hej ostt test  ".into(),
-            },
-        );
-
+        let daemon = env.mock_daemon(MockDaemonMode::stream(
+            &[("hej", " ostt"), ("hej", " ostt"), ("hej ostt", " test")],
+            "  hej ostt test  ",
+        ));
         let pcm = sample_pcm_bytes(4800); // 300 ms @ 16 kHz
 
-        // 1. Default streaming JSONL without processing action, with --param language=sv.
-        let out = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "--param",
-                    "language=sv",
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&pcm),
-            )
-            .await;
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "stderr: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let lines: Vec<Value> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(
-            lines.len(),
-            3,
-            "expected 2 deduplicated partials + 1 final: {lines:?}"
-        );
+        let mut args = STREAM_ARGS.to_vec();
+        args.extend(["--param", "language=sv"]);
+        let out = env.run(&args, &pcm).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let (partials, last) = split_events(&lines);
 
-        let partial_keys: BTreeSet<&str> =
-            ["event", "committed", "tentative"].into_iter().collect();
-        assert_eq!(keys_of(&lines[0]), partial_keys);
-        assert_eq!(
-            lines[0],
-            serde_json::json!({"event": "partial", "committed": "hej", "tentative": " ostt"})
-        );
-        assert_eq!(
-            lines[1],
-            serde_json::json!({"event": "partial", "committed": "hej ostt", "tentative": " test"})
-        );
-
-        let final_keys: BTreeSet<&str> = [
-            "event",
-            "text",
-            "raw_text",
-            "model",
-            "provider",
-            "model_id",
-            "history_id",
-            "process",
-            "timing",
-        ]
-        .into_iter()
-        .collect();
-        let final_ev = &lines[2];
-        assert_eq!(keys_of(final_ev), final_keys);
-        assert_eq!(final_ev["event"], "final");
-        assert_eq!(final_ev["raw_text"], "hej OSTT test");
-        assert_eq!(final_ev["text"], "hej OSTT test");
-        assert_eq!(final_ev["model"], "parakeet/stream-mock");
-        assert_eq!(final_ev["provider"], "parakeet");
-        assert_eq!(final_ev["model_id"], "stream-mock");
-        let hid = final_ev["history_id"].as_i64().expect("history_id saved");
-        assert_eq!(env.history_text(hid), "hej OSTT test");
-        assert!(final_ev["process"].is_null());
-        assert!(final_ev["timing"]["transcription_ms"].is_u64());
-        assert!(final_ev["timing"]["process_ms"].is_null());
-
-        // Exact PCM byte parity, --param language=sv, and saved keywords reached the daemon.
-        {
-            let state = recorded.lock().unwrap();
-            assert_eq!(state.pcm_streams[0], pcm);
-            assert_eq!(state.stream_begin_configs[0]["language"], "sv");
-            assert_eq!(
-                state.stream_begin_configs[0]["vocabulary"],
-                serde_json::json!(["OSTT", "Parakeet"])
+        // Partials may be skipped, but come in order and never repeat.
+        let snapshots = [("hej", " ostt"), ("hej ostt", " test")];
+        let mut expected = snapshots.iter();
+        for (committed, tentative) in &partials {
+            assert!(
+                expected.any(|(c, t)| c == committed && t == tentative),
+                "unexpected or out-of-order partial in {partials:?}"
             );
         }
 
-        // 2. Processing action (`-p upper`) runs on final text only.
-        let processed = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "--input-format",
-                    "s16le",
-                    "--sample-rate",
-                    "16000",
-                    "-p",
-                    "upper",
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&pcm),
-            )
-            .await;
+        assert_eq!(last["raw_text"], "hej OSTT test");
+        assert_eq!(last["text"], "hej OSTT test");
+        assert_eq!(last["model"], "parakeet/stream-mock");
+        assert_eq!(last["provider"], "parakeet");
+        assert_eq!(last["model_id"], "stream-mock");
+        let history_id = last["history_id"].as_i64().expect("history_id saved");
+        assert_eq!(env.history_text(history_id), "hej OSTT test");
+        assert!(last["process"].is_null());
+        assert!(last["timing"]["transcription_ms"].is_u64());
+        assert!(last["timing"]["process_ms"].is_null());
+
+        // The audio arrives byte for byte, with `--param` and saved keywords.
+        let state = daemon.recorded.lock().unwrap();
+        assert_eq!(state.pcm_streams[0], pcm);
+        assert_eq!(state.stream_begin_configs[0]["language"], "sv");
         assert_eq!(
-            processed.status.code(),
-            Some(0),
-            "stderr: {}",
-            String::from_utf8_lossy(&processed.stderr)
+            state.stream_begin_configs[0]["vocabulary"],
+            serde_json::json!(["OSTT", "Parakeet"])
         );
-        let p_lines: Vec<Value> = String::from_utf8(processed.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(p_lines[0]["event"], "partial");
-        assert_eq!(p_lines[0]["committed"], "hej");
-        let p_final = p_lines.last().unwrap();
-        assert_eq!(p_final["event"], "final");
-        assert_eq!(p_final["raw_text"], "hej OSTT test");
-        assert_eq!(p_final["text"], "HEJ OSTT TEST");
-        assert_eq!(p_final["process"]["action"], "upper");
-        assert_eq!(p_final["process"]["status"], "ok");
-        assert!(p_final["process"]["error"].is_null());
-        assert!(p_final["timing"]["process_ms"].is_u64());
-
-        // 3. Failed processing action (`-p fail`) with `-o file`: delivers raw text, emits final, exits 3.
-        let out_file = env.root.path().join("streamed.txt");
-        let failed = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "-p",
-                    "fail",
-                    "-o",
-                    out_file.to_str().unwrap(),
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&pcm),
-            )
-            .await;
-        assert_eq!(failed.status.code(), Some(3));
-        let f_lines: Vec<Value> = String::from_utf8(failed.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        let f_final = f_lines.last().unwrap();
-        assert_eq!(f_final["event"], "final");
-        assert_eq!(f_final["text"], "hej OSTT test");
-        assert_eq!(f_final["raw_text"], "hej OSTT test");
-        assert_eq!(f_final["process"]["action"], "fail");
-        assert_eq!(f_final["process"]["status"], "failed");
-        assert!(f_final["process"]["error"].is_string());
-        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hej OSTT test");
-        let err_json: Value = serde_json::from_slice(&failed.stderr).unwrap();
-        assert_eq!(err_json["error"]["kind"], "process_failed");
-
-        // 4. Explicit output delivery failure (`-o /nonexistent/...`): suppresses `final` and exits 1.
-        let bad_out = env.root.path().join("no-such-dir/out.txt");
-        let bad_delivery = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "-o",
-                    bad_out.to_str().unwrap(),
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&pcm),
-            )
-            .await;
-        assert_eq!(bad_delivery.status.code(), Some(1));
-        let delivery_lines: Vec<Value> = String::from_utf8(bad_delivery.stdout)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert!(
-            delivery_lines.iter().all(|l| l["event"] != "final"),
-            "final event must not be emitted when explicit output delivery fails: {delivery_lines:?}"
-        );
-
-        // 5. `--format text` with `--stream` outputs only the final text (no JSONL partials).
-        let text_out = env
-            .run(
-                &["transcribe", "-", "--stream", "--format", "text"],
-                Some(&pcm),
-            )
-            .await;
-        assert_eq!(text_out.status.code(), Some(0));
-        assert_eq!(
-            String::from_utf8(text_out.stdout).unwrap().trim(),
-            "hej OSTT test"
-        );
-
-        daemon_handle.abort();
-
-        // 6. Empty final transcript skips `-p` processing (even `-p fail` exits 0 with process: null).
-        let (empty_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::Stream {
-                partials: vec![],
-                final_text: "   ".into(),
-            },
-        );
-        let empty_tx = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "-p",
-                    "fail",
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&pcm),
-            )
-            .await;
-        assert_eq!(empty_tx.status.code(), Some(0));
-        let empty_final: Value = serde_json::from_slice(&empty_tx.stdout).unwrap();
-        assert_eq!(empty_final["event"], "final");
-        assert_eq!(empty_final["text"], "");
-        assert_eq!(empty_final["raw_text"], "");
-        assert!(empty_final["process"].is_null());
-        assert!(empty_final["timing"]["process_ms"].is_null());
-        empty_handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn streaming_not_supported_and_error_kinds_through_real_binary() {
+    async fn stream_runs_the_action_on_the_final_text_only() {
         let env = TestEnv::new();
-        let (daemon_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::StreamingNotSupported,
+        let _daemon = env.mock_daemon(MockDaemonMode::stream(&[("hej", " ostt")], "hej ostt"));
+        let mut args = STREAM_ARGS.to_vec();
+        args.extend([
+            "--input-format",
+            "s16le",
+            "--sample-rate",
+            "16000",
+            "-p",
+            "upper",
+        ]);
+        let out = env.run(&args, &sample_pcm_bytes(4800)).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let (partials, last) = split_events(&lines);
+        assert!(partials.iter().all(|(c, _)| c == "hej"));
+        assert_eq!(last["raw_text"], "hej OSTT");
+        assert_eq!(last["text"], "HEJ OSTT");
+        assert_eq!(last["process"]["action"], "upper");
+        assert_eq!(last["process"]["status"], "ok");
+        assert!(last["process"]["error"].is_null());
+        assert!(last["timing"]["process_ms"].is_u64());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_with_a_failed_action_delivers_the_raw_text_and_exits_3() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::stream(&[], "hej ostt"));
+        let out_file = env.root.path().join("streamed.txt");
+        let mut args = STREAM_ARGS.to_vec();
+        args.extend(["-p", "fail", "-o", out_file.to_str().unwrap()]);
+        let out = env.run(&args, &sample_pcm_bytes(4800)).await;
+        assert_json_error(&out, 3, "process_failed");
+        let lines = parse_jsonl(&out.stdout);
+        let (_, last) = split_events(&lines);
+        assert_eq!(last["text"], "hej OSTT");
+        assert_eq!(last["raw_text"], "hej OSTT");
+        assert_eq!(last["process"]["action"], "fail");
+        assert_eq!(last["process"]["status"], "failed");
+        assert!(last["process"]["error"].is_string());
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "hej OSTT");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_prints_no_final_when_explicit_delivery_fails() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::stream(&[], "hej"));
+        let bad_out = env.root.path().join("no-such-dir/out.txt");
+        let mut args = STREAM_ARGS.to_vec();
+        args.extend(["-o", bad_out.to_str().unwrap()]);
+        let out = env.run(&args, &sample_pcm_bytes(4800)).await;
+        assert_json_error(&out, 1, "other");
+        let lines = parse_jsonl(&out.stdout);
+        assert!(
+            lines.iter().all(|line| line["event"] != "final"),
+            "{lines:?}"
         );
+    }
 
-        // 1. Local model whose daemon reports `streaming_not_supported` -> exit 1, structured JSON error.
-        let local_unsupported = env
-            .run(
-                &["transcribe", "-", "--stream", "--format", "jsonl"],
-                Some(&[0u8; 64]),
-            )
-            .await;
-        assert_eq!(local_unsupported.status.code(), Some(1));
-        assert!(local_unsupported.stdout.is_empty());
-        let err: Value = serde_json::from_slice(&local_unsupported.stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "streaming_not_supported");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_with_an_empty_transcript_skips_the_action() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::stream(&[], "   "));
+        let mut args = STREAM_ARGS.to_vec();
+        args.extend(["-p", "fail"]);
+        let out = env.run(&args, &sample_pcm_bytes(4800)).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let (partials, last) = split_events(&lines);
+        assert!(partials.is_empty());
+        assert_eq!(last["text"], "");
+        assert_eq!(last["raw_text"], "");
+        assert!(last["process"].is_null());
+        assert!(last["timing"]["process_ms"].is_null());
+    }
 
-        // 2. Cloud WITHOUT saved API key -> streaming_not_supported (not missing_api_key).
-        let cloud_no_key = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "-m",
-                    "openai/whisper-1",
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&[0u8; 64]),
-            )
-            .await;
-        assert_eq!(cloud_no_key.status.code(), Some(1));
-        let err: Value = serde_json::from_slice(&cloud_no_key.stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "streaming_not_supported");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_drops_a_dangling_odd_byte_and_still_finishes() {
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::stream(&[], "hej"));
+        let out = env.run(&STREAM_ARGS, &[1, 2, 3]).await;
+        assert_success(&out);
+        assert!(out.stderr.is_empty());
+        let lines = parse_jsonl(&out.stdout);
+        assert_eq!(split_events(&lines).1["text"], "hej");
+        assert_eq!(daemon.recorded.lock().unwrap().pcm_streams[0], [1, 2]);
+    }
 
-        // 3. Cloud WITH saved API key, plus external command and HTTP -> streaming_not_supported.
-        env.write_credentials("openai = \"sk-test-dummy\"\n");
-        for model in ["openai/whisper-1", "command/mock-cmd", "http/mock-http"] {
-            let out = env
-                .run(
-                    &[
-                        "transcribe",
-                        "-",
-                        "--stream",
-                        "-m",
-                        model,
-                        "--format",
-                        "jsonl",
-                    ],
-                    Some(&[0u8; 64]),
-                )
-                .await;
-            assert_eq!(out.status.code(), Some(1), "model: {model}");
-            assert!(out.stdout.is_empty());
-            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(
-                err["error"]["kind"], "streaming_not_supported",
-                "model: {model}"
+    /// `transcription_ms` is the time from the end of audio to the final
+    /// result, not the length of the dictation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_transcription_ms_measures_finishing_after_the_end_of_audio() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::Stream {
+            partials: Vec::new(),
+            final_text: "paced".into(),
+            final_delay: Duration::from_millis(300),
+        });
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        // 1.5 s of audio, delivered in real time.
+        for _ in 0..15 {
+            stdin.write_all(&sample_pcm_bytes(1600)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(stdin);
+        let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let ms = split_events(&lines).1["timing"]["transcription_ms"]
+            .as_u64()
+            .unwrap();
+        assert!((300..1_000).contains(&ms), "transcription_ms = {ms}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_stdout_reader_still_gets_the_final() {
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::Flood);
+        let mut child = env.spawn(&STREAM_ARGS);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&sample_pcm_bytes(1600))
+            .unwrap();
+
+        // Nobody reads stdout yet. The daemon must still be able to send
+        // everything, far more than the pipes hold.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !daemon.flood_sent.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon was blocked by a reader that did not keep up"
             );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // 4. Unknown provider/model -> model_not_found (NOT streaming_not_supported).
-        for unknown in ["foo/bar", "openai/does-not-exist", "command/does-not-exist"] {
+        let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let (partials, last) = split_events(&lines);
+        assert_eq!(last["text"], "flooded");
+        assert!(partials.len() < 2_000, "partials were not coalesced");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_signal_ends_the_audio_and_the_stream_still_finishes() {
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let env = TestEnv::new();
+            let daemon = env.mock_daemon(MockDaemonMode::stream(&[("hej", "")], "hej då"));
+            let mut child = env.spawn(&STREAM_ARGS);
+            let mut stdin = child.stdin.take().unwrap();
+            let pcm = sample_pcm_bytes(1600);
+            stdin.write_all(&pcm).unwrap();
+
+            // The first partial shows the stream is running; stdin stays open.
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["event"],
+                "partial"
+            );
+            unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+
+            let status = wait_exit(&mut child, Duration::from_secs(5)).await;
+            drop(stdin);
+            assert_eq!(status.code(), Some(0), "signal {signal}");
+            let mut rest = Vec::new();
+            stdout.read_to_end(&mut rest).unwrap();
+            let lines = parse_jsonl(&rest);
+            let last = lines.last().expect("a final event");
+            assert_eq!(last["event"], "final");
+            assert_eq!(last["text"], "hej då");
+            assert_eq!(
+                env.history_text(last["history_id"].as_i64().unwrap()),
+                "hej då"
+            );
+            assert_eq!(daemon.recorded.lock().unwrap().pcm_streams[0], pcm);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_signal_aborts_the_stream() {
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::NoFinal);
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&sample_pcm_bytes(1600)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while daemon
+            .recorded
+            .lock()
+            .unwrap()
+            .stream_begin_configs
+            .is_empty()
+        {
+            assert!(Instant::now() < deadline, "the stream did not start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Let ostt reach the stream's event loop after the handshake.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the first signal only ends the audio"
+        );
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = wait_exit(&mut child, Duration::from_secs(5)).await;
+        drop(stdin);
+        assert_eq!(status.signal(), Some(libc::SIGINT));
+        let mut stdout = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        assert!(stdout.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_fails_for_models_that_do_not_stream() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::Refuse("streaming_not_supported"));
+        let out = env.run(&STREAM_ARGS, &[0u8; 64]).await;
+        assert_json_error(&out, 1, "streaming_not_supported");
+        assert!(out.stdout.is_empty());
+
+        // Cloud and external models fail the same way, with or without an API key.
+        let without_key = env
+            .run(
+                &[&STREAM_ARGS[..], &["-m", "openai/whisper-1"]].concat(),
+                &[0u8; 64],
+            )
+            .await;
+        assert_json_error(&without_key, 1, "streaming_not_supported");
+        env.write_credentials("openai = \"sk-test-dummy\"\n");
+        // External profiles never stream, so an unknown one fails the same way.
+        for model in [
+            "openai/whisper-1",
+            "command/mock-cmd",
+            "http/mock-http",
+            "command/does-not-exist",
+        ] {
             let out = env
-                .run(
-                    &[
-                        "transcribe",
-                        "-",
-                        "--stream",
-                        "-m",
-                        unknown,
-                        "--format",
-                        "jsonl",
-                    ],
-                    Some(&[0u8; 64]),
-                )
+                .run(&[&STREAM_ARGS[..], &["-m", model]].concat(), &[0u8; 64])
                 .await;
-            assert_eq!(out.status.code(), Some(1), "model: {unknown}");
-            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(err["error"]["kind"], "model_not_found", "model: {unknown}");
+            assert_json_error(&out, 1, "streaming_not_supported");
+            assert!(out.stdout.is_empty(), "model: {model}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_reports_model_selection_errors() {
+        let env = TestEnv::new();
+        for model in ["foo/bar", "openai/does-not-exist"] {
+            let unknown = env
+                .run(&[&STREAM_ARGS[..], &["-m", model]].concat(), &[0u8; 64])
+                .await;
+            assert_json_error(&unknown, 1, "model_not_found");
         }
 
-        // 5. No model selected -> no_model_selected.
-        let no_model_env = TestEnv::with_selected_model(None);
-        let no_model = no_model_env
+        let no_model = TestEnv::with_selected_model(None)
+            .run(&STREAM_ARGS, &[0u8; 64])
+            .await;
+        assert_json_error(&no_model, 1, "no_model_selected");
+
+        let missing = env
             .run(
-                &["transcribe", "-", "--stream", "--format", "jsonl"],
-                Some(&[0u8; 64]),
+                &[&STREAM_ARGS[..], &["-m", "parakeet/parakeet-ultra"]].concat(),
+                &[0u8; 64],
             )
             .await;
-        assert_eq!(no_model.status.code(), Some(1));
-        let err: Value = serde_json::from_slice(&no_model.stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "no_model_selected");
+        assert_json_error(&missing, 1, "model_not_downloaded");
+    }
 
-        // 6. Uninstalled local model -> model_not_downloaded.
-        let missing_model = env
-            .run(
-                &[
-                    "transcribe",
-                    "-",
-                    "--stream",
-                    "-m",
-                    "parakeet/parakeet-ultra",
-                    "--format",
-                    "jsonl",
-                ],
-                Some(&[0u8; 64]),
-            )
-            .await;
-        assert_eq!(missing_model.status.code(), Some(1));
-        let err: Value = serde_json::from_slice(&missing_model.stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "model_not_downloaded");
+    /// A busy daemon fails the stream instead of loading a second copy of
+    /// the model in-process.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_fails_with_daemon_busy_when_the_daemon_is_busy() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::Refuse("busy"));
+        let out = env.run(&STREAM_ARGS, &sample_pcm_bytes(1600)).await;
+        let error = assert_json_error(&out, 1, "daemon_busy");
+        assert!(out.stdout.is_empty());
+        assert!(
+            !format!("{error}").contains("Failed to load model"),
+            "{error}"
+        );
+    }
 
-        // 7. Usage errors -> exit 2, invalid_arguments.
-        for bad_args in [
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_rejects_invalid_arguments() {
+        let env = TestEnv::new();
+        for args in [
             &["transcribe", "-", "--format", "jsonl"][..],
-            &["transcribe", "clip.wav", "--stream", "--format", "jsonl"][..],
-            &["transcribe", "-", "--stream", "--format", "json"][..],
+            &["transcribe", "clip.wav", "--stream", "--format", "jsonl"],
+            &["transcribe", "-", "--stream", "--format", "json"],
             &[
                 "transcribe",
                 "-",
                 "--stream",
+                "--input-format",
+                "s16le",
                 "--sample-rate",
                 "48000",
                 "--format",
                 "jsonl",
-            ][..],
-            &["transcribe", "-", "--stream", "-p", "--format", "jsonl"][..],
+            ],
         ] {
-            let out = env.run(bad_args, Some(&[0u8; 64])).await;
-            assert_eq!(out.status.code(), Some(2), "args: {bad_args:?}");
-            assert!(out.stdout.is_empty());
-            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(
-                err["error"]["kind"], "invalid_arguments",
-                "args: {bad_args:?}"
-            );
+            let out = env.run(args, &[0u8; 64]).await;
+            assert_json_error(&out, 2, "invalid_arguments");
+            assert!(out.stdout.is_empty(), "args: {args:?}");
         }
 
-        // Picker + --format jsonl error message accurately names `--format jsonl`.
-        let picker_jsonl = env
+        let picker = env
             .run(
                 &["transcribe", "-", "--stream", "-p", "--format", "jsonl"],
-                Some(&[0u8; 64]),
+                &[0u8; 64],
             )
             .await;
-        let err: Value = serde_json::from_slice(&picker_jsonl.stderr).unwrap();
+        let error = assert_json_error(&picker, 2, "invalid_arguments");
         assert!(
-            err["error"]["message"]
+            error["message"]
                 .as_str()
                 .unwrap()
                 .contains("--format jsonl"),
-            "stderr: {err}"
+            "{error}"
         );
 
-        daemon_handle.abort();
-
-        // 8. Empty and odd-byte stdin against a streaming daemon -> exit 1, kind = other.
-        let (stream_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::Stream {
-                partials: vec![],
-                final_text: "unused".into(),
-            },
-        );
-        for (input, expected_substr) in [
-            (&[][..], "No audio data"),
-            (&[0x01, 0x02, 0x03][..], "odd byte count"),
+        // Without JSON output the errors are clap's human ones.
+        for args in [
+            &["transcribe", "-", "--stream"][..],
+            &["transcribe", "-", "--stream", "--format", "text"],
         ] {
-            let out = env
-                .run(
-                    &["transcribe", "-", "--stream", "--format", "jsonl"],
-                    Some(input),
-                )
-                .await;
-            assert_eq!(out.status.code(), Some(1));
-            assert!(out.stdout.is_empty());
-            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-            assert_eq!(err["error"]["kind"], "other");
+            let out = env.run(args, &[0u8; 64]).await;
+            assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
-                err["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(expected_substr),
-                "stderr: {err}"
+                stderr.starts_with("error: ")
+                    && stderr.contains("--stream requires --format jsonl"),
+                "{stderr}"
             );
         }
-        stream_handle.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn streaming_exits_promptly_on_daemon_error_or_broken_pipe_while_stdin_stays_open() {
-        let env = TestEnv::new();
-
-        // 1. Daemon returns a mid-stream error while child stdin pipe remains OPEN.
-        let (err_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::ErrorAfterFirstChunk("mid-stream inference failure".into()),
-        );
-
-        let mut cmd = env.base_command(&["transcribe", "-", "--stream", "--format", "jsonl"]);
-        cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        // Write 1 chunk and deliberately KEEP `stdin` open!
-        stdin.write_all(&sample_pcm_bytes(320)).unwrap();
-        stdin.flush().unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "ostt hung on mid-stream daemon error while stdin stayed open"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        drop(stdin);
-        assert_eq!(status.code(), Some(1));
-        let mut stderr = String::new();
-        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
-        let err: Value = serde_json::from_str(&stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "provider_error");
-        err_handle.abort();
-
-        // 2. Reader closes stdout early (BrokenPipe) after first partial while stdin stays OPEN.
-        // Use PartialPerChunk + writes below POSIX PIPE_BUF (512 bytes on macOS) so pipe chunk
-        // splitting can never exhaust the daemon's partials before stdout is closed.
-        let (bp_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::PartialPerChunk,
-        );
-        let mut cmd = env.base_command(&["transcribe", "-", "--stream", "--format", "jsonl"]);
-        cmd.stdin(Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-
-        stdin.write_all(&sample_pcm_bytes(64)).unwrap();
-        stdin.flush().unwrap();
-
-        // Read the first partial line, then close stdout to trigger BrokenPipe on the next partial.
-        let mut reader = BufReader::new(stdout);
-        let mut first_line = String::new();
-        reader.read_line(&mut first_line).unwrap();
-        let parsed: Value = serde_json::from_str(&first_line).unwrap();
-        assert_eq!(parsed["event"], "partial");
-        assert_eq!(parsed["committed"], "chunk-1");
-        drop(reader);
-
-        // Send a second chunk (triggering a fresh partial write to closed stdout), while STILL keeping stdin open!
-        let _ = stdin.write_all(&sample_pcm_bytes(64));
-        let _ = stdin.flush();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("ostt hung on BrokenPipe while stdin stayed open");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        drop(stdin);
-        assert_eq!(status.code(), Some(1));
-        bp_handle.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn streaming_falls_back_in_process_when_older_daemon_disconnects_on_stream_begin() {
-        let env = TestEnv::new();
-        let (daemon_handle, _) = spawn_mock_daemon(
-            &env.socket_path(),
-            "stream-mock",
-            MockDaemonMode::OlderDaemonDisconnect,
-        );
-
         let out = env
-            .run(
-                &["transcribe", "-", "--stream", "--format", "jsonl"],
-                Some(&[0u8; 64]),
-            )
+            .run(&["transcribe", "-", "--sample-rate", "16000"], &[0u8; 64])
             .await;
-        assert_eq!(out.status.code(), Some(1));
-        assert!(out.stdout.is_empty());
-        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(err["error"]["kind"], "provider_error");
-        let combined = format!(
-            "{} {:?}",
-            err["error"]["message"].as_str().unwrap_or(""),
-            err["error"]["causes"]
-        );
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            combined.contains("Failed to load model"),
-            "expected in-process Model::load fallback failure, got: {err}"
+            stderr.starts_with("error: the following required arguments were not provided:")
+                && stderr.contains("--input-format <INPUT_FORMAT>"),
+            "{stderr}"
         );
+    }
 
-        daemon_handle.abort();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_fails_on_empty_stdin() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::stream(&[], "unused"));
+        let out = env.run(&STREAM_ARGS, &[]).await;
+        let error = assert_json_error(&out, 1, "other");
+        assert!(out.stdout.is_empty());
+        assert!(
+            error["message"].as_str().unwrap().contains("No audio data"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_error_ends_the_stream_while_stdin_stays_open() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::ErrorAfterFirstChunk(
+            "mid-stream inference failure".into(),
+        ));
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&sample_pcm_bytes(320)).unwrap();
+
+        let status = wait_exit(&mut child, Duration::from_secs(3)).await;
+        drop(stdin);
+        let mut stderr = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        let out = Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
+        let error = assert_json_error(&out, 1, "provider_error");
+        assert!(
+            format!("{error}").contains("mid-stream inference failure"),
+            "{error}"
+        );
+    }
+
+    /// The reader of stdout going away ends the stream quietly, even while
+    /// stdin stays open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_closed_stdout_ends_the_stream_quietly() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::PartialPerChunk);
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        // Writes below POSIX PIPE_BUF (512 bytes on macOS) arrive as one frame
+        // each, so the second write always produces a second partial.
+        stdin.write_all(&sample_pcm_bytes(64)).unwrap();
+
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut first_line = String::new();
+        stdout.read_line(&mut first_line).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_line).unwrap()["committed"],
+            "chunk-1"
+        );
+        drop(stdout);
+        let _ = stdin.write_all(&sample_pcm_bytes(64));
+
+        let status = wait_exit(&mut child, Duration::from_secs(5)).await;
+        drop(stdin);
+        assert_eq!(status.code(), Some(0));
+        let mut stderr = Vec::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_end(&mut stderr)
+            .unwrap();
+        assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+    }
+
+    /// An older daemon closes the connection on `stream_begin`; ostt then
+    /// loads the model itself (here a placeholder file, so loading fails).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_falls_back_in_process_when_an_older_daemon_disconnects() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::OlderDaemonDisconnect);
+        let out = env.run(&STREAM_ARGS, &[0u8; 64]).await;
+        let error = assert_json_error(&out, 1, "provider_error");
+        assert!(out.stdout.is_empty());
+        assert!(
+            format!("{error}").contains("Failed to load model"),
+            "expected the in-process model load to be attempted, got: {error}"
+        );
+    }
+
+    /// The in-process fallback transcribing for real. Needs a streaming GGUF
+    /// in `OSTT_TEST_STREAMING_MODEL` and 16 kHz mono s16le speech in
+    /// `OSTT_TEST_STREAMING_PCM`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a streaming model; set OSTT_TEST_STREAMING_MODEL and OSTT_TEST_STREAMING_PCM"]
+    async fn stream_falls_back_in_process_and_transcribes_with_a_real_model() {
+        let model = std::env::var("OSTT_TEST_STREAMING_MODEL").expect("OSTT_TEST_STREAMING_MODEL");
+        let pcm = std::fs::read(
+            std::env::var("OSTT_TEST_STREAMING_PCM").expect("OSTT_TEST_STREAMING_PCM"),
+        )
+        .unwrap();
+        let env = TestEnv::new();
+        std::fs::copy(model, env.data.join("ostt/models/stream-mock.gguf")).unwrap();
+        let _daemon = env.mock_daemon(MockDaemonMode::OlderDaemonDisconnect);
+        let out = env.run(&STREAM_ARGS, &pcm).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let (partials, last) = split_events(&lines);
+        assert!(!partials.is_empty());
+        assert!(!last["text"].as_str().unwrap().is_empty(), "{last}");
     }
 }

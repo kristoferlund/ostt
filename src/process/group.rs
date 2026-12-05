@@ -93,13 +93,21 @@ impl EndSignals {
         Ok(signals)
     }
 
-    /// Waits for one of the signals and returns it.
+    /// Waits for one of the signals and returns it. Each signal is returned
+    /// once, so a second call waits for the next one.
     pub(crate) async fn recv(&self) -> i32 {
         let waits = self.pipes.iter().map(|(signal, pipe)| {
             Box::pin(async move {
-                // Readable means the handler wrote a byte: the signal came.
-                let _ = pipe.readable().await;
-                *signal
+                loop {
+                    // The handler writes a byte for each signal.
+                    if pipe.readable().await.is_err() {
+                        return *signal;
+                    }
+                    match pipe.try_read(&mut [0]) {
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        _ => return *signal,
+                    }
+                }
             })
         });
         futures_util::future::select_all(waits).await.0
