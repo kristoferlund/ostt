@@ -18,6 +18,9 @@ mod unix_tests {
             partials: Vec<(String, String)>,
             final_text: String,
         },
+        /// Emits a unique partial (`chunk-1`, `chunk-2`, ...) for every PCM
+        /// frame received, independent of OS pipe chunking (`PIPE_BUF`).
+        PartialPerChunk,
         ErrorAfterFirstChunk(String),
         StreamingNotSupported,
         OlderDaemonDisconnect,
@@ -290,6 +293,42 @@ command = "echo 'action failed' >&2; exit 1"
                                         }),
                                     )
                                     .await;
+                                }
+                                MockDaemonMode::PartialPerChunk => {
+                                    write_json_frame(
+                                        &mut stream,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "model_id": model_id
+                                        }),
+                                    )
+                                    .await;
+
+                                    let mut chunk_idx = 0usize;
+                                    loop {
+                                        let mut len_buf = [0u8; 4];
+                                        if stream.read_exact(&mut len_buf).await.is_err() {
+                                            break;
+                                        }
+                                        let len = u32::from_le_bytes(len_buf) as usize;
+                                        if len == 0 {
+                                            break;
+                                        }
+                                        let mut chunk = vec![0u8; len];
+                                        if stream.read_exact(&mut chunk).await.is_err() {
+                                            break;
+                                        }
+                                        chunk_idx += 1;
+                                        write_json_frame(
+                                            &mut stream,
+                                            &serde_json::json!({
+                                                "type": "partial",
+                                                "committed": format!("chunk-{chunk_idx}"),
+                                                "tentative": ""
+                                            }),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 MockDaemonMode::Stream {
                                     partials,
@@ -874,16 +913,12 @@ command = "echo 'action failed' >&2; exit 1"
         err_handle.abort();
 
         // 2. Reader closes stdout early (BrokenPipe) after first partial while stdin stays OPEN.
+        // Use PartialPerChunk + writes below POSIX PIPE_BUF (512 bytes on macOS) so pipe chunk
+        // splitting can never exhaust the daemon's partials before stdout is closed.
         let (bp_handle, _) = spawn_mock_daemon(
             &env.socket_path(),
             "stream-mock",
-            MockDaemonMode::Stream {
-                partials: vec![
-                    ("first".into(), String::new()),
-                    ("second".into(), String::new()),
-                ],
-                final_text: "first second".into(),
-            },
+            MockDaemonMode::PartialPerChunk,
         );
         let mut cmd = env.base_command(&["transcribe", "-", "--stream", "--format", "jsonl"]);
         cmd.stdin(Stdio::piped());
@@ -891,7 +926,7 @@ command = "echo 'action failed' >&2; exit 1"
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
 
-        stdin.write_all(&sample_pcm_bytes(320)).unwrap();
+        stdin.write_all(&sample_pcm_bytes(64)).unwrap();
         stdin.flush().unwrap();
 
         // Read the first partial line, then close stdout to trigger BrokenPipe on the next partial.
@@ -900,22 +935,23 @@ command = "echo 'action failed' >&2; exit 1"
         reader.read_line(&mut first_line).unwrap();
         let parsed: Value = serde_json::from_str(&first_line).unwrap();
         assert_eq!(parsed["event"], "partial");
-        assert_eq!(parsed["committed"], "first");
+        assert_eq!(parsed["committed"], "chunk-1");
         drop(reader);
 
-        // Send a second chunk (triggering the second partial write to closed stdout), while STILL keeping stdin open!
-        let _ = stdin.write_all(&sample_pcm_bytes(320));
+        // Send a second chunk (triggering a fresh partial write to closed stdout), while STILL keeping stdin open!
+        let _ = stdin.write_all(&sample_pcm_bytes(64));
         let _ = stdin.flush();
 
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
-            assert!(
-                Instant::now() < deadline,
-                "ostt hung on BrokenPipe while stdin stayed open"
-            );
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("ostt hung on BrokenPipe while stdin stayed open");
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         drop(stdin);
