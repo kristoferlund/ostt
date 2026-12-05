@@ -5,18 +5,45 @@
 
 use ratatui::{
     layout::{Constraint, Layout},
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
-use ratcn::{color::dim, runtime::DeclareCtx, Button, Dialog, DialogStyle, Input};
+use ratcn::{
+    color::dim, runtime::DeclareCtx, text_width::wrap_to_width, Button, Dialog, DialogStyle, Input,
+};
 
 const DIALOG_OUTER_WIDTH: u16 = 70;
-const DIALOG_INNER_WIDTH: usize = (DIALOG_OUTER_WIDTH - 4) as usize;
+
+/// The width inside a dialog declared in an area `area_width` cells wide:
+/// ratcn narrows the dialog to fit the area, and its border and padding take
+/// two cells on each side.
+fn inner_width(area_width: u16) -> usize {
+    usize::from(DIALOG_OUTER_WIDTH.min(area_width).saturating_sub(4))
+}
 
 /// A dialog whose `body_height` rows of body are declared by `body`.
 pub(crate) fn dialog<S: 'static, M: 'static>(
     title: impl Into<String>,
     body_height: u16,
     body: impl FnOnce(&mut DeclareCtx<'_, S, M>) + 'static,
+    action: &str,
+    on_press: impl Fn() -> M + 'static,
+) -> Dialog<S, M> {
+    base_dialog(title, action, on_press).content(body_height, body)
+}
+
+/// A dialog that shows `text`, word-wrapped to the width the dialog gets.
+pub(crate) fn message_dialog<S: 'static, M: 'static>(
+    title: impl Into<String>,
+    text: String,
+    action: &str,
+    on_press: impl Fn() -> M + 'static,
+) -> Dialog<S, M> {
+    base_dialog(title, action, on_press).description(keep_indentation(&text))
+}
+
+/// The look every dialog shares, with its `<action>` button.
+fn base_dialog<S: 'static, M: 'static>(
+    title: impl Into<String>,
     action: &str,
     on_press: impl Fn() -> M + 'static,
 ) -> Dialog<S, M> {
@@ -28,12 +55,12 @@ pub(crate) fn dialog<S: 'static, M: 'static>(
             DialogStyle {
                 background: bg,
                 border: theme.border,
+                description_foreground: theme.foreground,
                 ..style
             }
         })
         .title(title)
         .outer_width(DIALOG_OUTER_WIDTH)
-        .content(body_height, body)
         .footer(1, move |ctx| {
             let button_area = ctx
                 .area()
@@ -42,105 +69,35 @@ pub(crate) fn dialog<S: 'static, M: 'static>(
         })
 }
 
-/// A dialog that shows centered, word-wrapped `text`.
-pub(crate) fn message_dialog<S: 'static, M: 'static>(
-    title: impl Into<String>,
-    text: String,
-    action: &str,
-    on_press: impl Fn() -> M + 'static,
-) -> Dialog<S, M> {
-    let wrapped = wrap_dialog_lines(&text, DIALOG_INNER_WIDTH);
-    let height = wrapped.len().max(1) as u16;
-    let wrapped_text = wrapped.join("\n");
-    dialog(
-        title,
-        height,
-        move |ctx| {
-            ctx.paint_widget(
-                Paragraph::new(wrapped_text)
-                    .centered()
-                    .wrap(Wrap { trim: false }),
-                ctx.area(),
-            )
-        },
-        action,
-        on_press,
-    )
-}
-
-fn wrap_dialog_lines(text: &str, max_width: usize) -> Vec<String> {
-    let max_width = max_width.max(1);
-    let mut out = Vec::new();
-    for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_len = 0usize;
-        for word in raw_line.split_whitespace() {
-            let word_len = word.chars().count();
-            if current_len == 0 {
-                if word_len <= max_width {
-                    current.push_str(word);
-                    current_len = word_len;
-                } else {
-                    push_hard_wrapped(&mut out, word, max_width);
-                }
-            } else if current_len + 1 + word_len <= max_width {
-                current.push(' ');
-                current.push_str(word);
-                current_len += 1 + word_len;
-            } else {
-                out.push(std::mem::take(&mut current));
-                current_len = 0;
-                if word_len <= max_width {
-                    current.push_str(word);
-                    current_len = word_len;
-                } else {
-                    push_hard_wrapped(&mut out, word, max_width);
-                }
-            }
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn push_hard_wrapped(out: &mut Vec<String>, word: &str, max_width: usize) {
-    let mut chunk = String::new();
-    let mut count = 0usize;
-    for ch in word.chars() {
-        if count == max_width {
-            out.push(std::mem::take(&mut chunk));
-            count = 0;
-        }
-        chunk.push(ch);
-        count += 1;
-    }
-    if !chunk.is_empty() {
-        out.push(chunk);
-    }
+/// `text` with each line's leading spaces made non-breaking, which ratcn's
+/// wrapping would otherwise trim, so indented error output stays indented.
+fn keep_indentation(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            let body = line.trim_start_matches(' ');
+            "\u{a0}".repeat(line.len() - body.len()) + body
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A dialog with centered `instructions` above borderless fields, each with an
-/// optional label line. Inputs are declared as `input-0`, `input-1`, ….
+/// optional label line, to be declared in an area `area_width` cells wide.
+/// Inputs are declared as `input-0`, `input-1`, ….
 pub(crate) fn form_dialog<S: 'static, M: 'static>(
     title: impl Into<String>,
     instructions: &'static str,
     fields: Vec<(&'static str, Input<S, M>)>,
+    area_width: u16,
     action: &str,
     on_press: impl Fn() -> M + 'static,
 ) -> Dialog<S, M> {
+    // A form's body declares inputs, so ratcn needs its height up front
+    // rather than measuring it: the instructions are wrapped here.
     let wrapped_instructions = if instructions.is_empty() {
         Vec::new()
     } else {
-        wrap_dialog_lines(instructions, DIALOG_INNER_WIDTH)
+        wrap_to_width(instructions, inner_width(area_width))
     };
     let instructions_height = match wrapped_instructions.len() as u16 {
         0 => 0,
@@ -163,12 +120,7 @@ pub(crate) fn form_dialog<S: 'static, M: 'static>(
         height,
         move |ctx| {
             let areas = Layout::vertical(constraints).split(ctx.area());
-            ctx.paint_widget(
-                Paragraph::new(instructions_text)
-                    .centered()
-                    .wrap(Wrap { trim: false }),
-                areas[0],
-            );
+            ctx.paint_widget(Paragraph::new(instructions_text).centered(), areas[0]);
             for (index, (label, input)) in fields.into_iter().enumerate() {
                 let row = 1 + index * 3;
                 ctx.paint_widget(Paragraph::new(label), areas[row]);
@@ -183,23 +135,109 @@ pub(crate) fn form_dialog<S: 'static, M: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use ratcn::{runtime::Ratcn, Theme};
+
+    /// The rows of the dialog `build` makes for a `width`-column terminal,
+    /// drawn on one, with borders and non-breaking spaces as spaces.
+    fn render(width: u16, build: impl Fn(u16) -> Dialog<(), ()>) -> Vec<String> {
+        let mut ratcn: Ratcn<(), ()> = Ratcn::new();
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                ratcn.render(frame, frame.area(), &(), &Theme::default_dark(), |ctx| {
+                    ctx.modal("dialog", build(ctx.area().width), ctx.area());
+                });
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .replace(['│', '\u{a0}'], " ")
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn render_message(text: &str, width: u16) -> Vec<String> {
+        render(width, |_| {
+            message_dialog("Start Daemon", text.to_string(), "Start", || ())
+        })
+    }
+
+    /// Whether `rows` show all of `text`, however it is wrapped.
+    fn shows(rows: &[String], text: &str) -> bool {
+        let squeeze = |text: &str| text.split_whitespace().collect::<String>();
+        squeeze(&rows.concat()).contains(&squeeze(text))
+    }
+
+    // A dialog is never wider than the terminal, so text wrapped for a wide
+    // one would be cut off, question and all, in a narrow terminal.
+    #[test]
+    fn message_dialog_wraps_to_the_width_it_gets() {
+        let text = "Activated \"handy-computer/very-long-custom-streaming-model-repository-name-gguf\".\n\nStreaming works best with the daemon running\nso the model stays loaded for instant startup.\n\nStart daemon now?";
+        for width in [50, 100] {
+            let rows = render_message(text, width);
+            assert!(
+                shows(&rows, text),
+                "text cut off at {width} columns:\n{}",
+                rows.join("\n")
+            );
+            let question = rows
+                .iter()
+                .position(|row| row.contains("Start daemon now?"))
+                .expect("question shown");
+            assert!(
+                rows[question + 1..]
+                    .iter()
+                    .any(|row| row.contains("<Start>")),
+                "the button follows the text at {width} columns"
+            );
+        }
+    }
 
     #[test]
-    fn wrap_dialog_lines_wraps_long_messages_and_preserves_blank_lines() {
-        let offline =
-            "Could not load remote registry; custom URL entry is still available with [c]";
-        let lines = wrap_dialog_lines(offline, DIALOG_INNER_WIDTH);
-        assert_eq!(lines.len(), 2);
-        assert!(lines
-            .iter()
-            .all(|line| line.chars().count() <= DIALOG_INNER_WIDTH));
+    fn message_dialog_keeps_indentation() {
+        let rows = render_message("Failed:\n    indented detail", 80);
+        let failed = rows.iter().find(|row| row.contains("Failed:")).unwrap();
+        let detail = rows.iter().find(|row| row.contains("indented")).unwrap();
+        assert_eq!(
+            detail.find("indented").unwrap(),
+            failed.find("Failed:").unwrap() + 4
+        );
+    }
 
-        let multi = "Activated \"handy-computer/very-long-custom-streaming-model-repository-name-gguf\".\n\nStart daemon now?";
-        let lines = wrap_dialog_lines(multi, DIALOG_INNER_WIDTH);
-        assert!(lines
-            .iter()
-            .all(|line| line.chars().count() <= DIALOG_INNER_WIDTH));
-        assert!(lines.iter().any(String::is_empty));
-        assert_eq!(lines.last().map(String::as_str), Some("Start daemon now?"));
+    #[test]
+    fn form_dialog_wraps_instructions_to_the_width_it_gets() {
+        let instructions = "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, and Voxtral (.gguf, ggml-*.bin).";
+        for width in [40, 50, 100] {
+            let rows = render(width, |area_width| {
+                form_dialog(
+                    "Custom",
+                    instructions,
+                    vec![("Label", Input::new())],
+                    area_width,
+                    "Next",
+                    || (),
+                )
+            });
+            let screen = rows.join("\n");
+            for line in instructions.lines() {
+                assert!(
+                    shows(&rows, line),
+                    "instructions cut off at {width} columns:\n{screen}"
+                );
+            }
+            let instructions_end = rows.iter().rposition(|row| row.contains("bin).")).unwrap();
+            let label = rows.iter().position(|row| row.contains("Label")).unwrap();
+            assert!(
+                instructions_end < label,
+                "instructions overlap the field at {width} columns:\n{screen}"
+            );
+        }
     }
 }

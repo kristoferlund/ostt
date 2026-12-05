@@ -11,7 +11,8 @@ use super::{format_bytes, Msg};
 use crate::transcription::local_models::full_model_id;
 use crate::ui::components::modal::{self, form_dialog, message_dialog};
 
-pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
+/// The open dialog, to be declared in an area `area_width` cells wide.
+pub(super) fn dialog(state: &State, area_width: u16) -> Option<Dialog<State, Msg>> {
     let dialog = match &state.mode {
         Mode::Browse | Mode::Info { .. } => return None,
         Mode::CustomUrl => form_dialog(
@@ -24,6 +25,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
                     .value(|s: &State| &s.url_input, Msg::Url)
                     .on_submit(|| Msg::Accept),
             )],
+            area_width,
             "Next",
             || Msg::Accept,
         ),
@@ -44,6 +46,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
                         .on_submit(|| Msg::Accept),
                 ),
             ],
+            area_width,
             "Download",
             || Msg::Accept,
         ),
@@ -73,7 +76,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
         Mode::ConfirmStartDaemon { entry } => message_dialog(
             "Start Daemon",
             format!(
-                "Activated \"{}\".\n\nStreaming works best with the daemon running\nso the model stays loaded for instant startup.\n\nStart daemon now?",
+                "Activated \"{}\".\n\nStreaming works best with the daemon running so the model stays loaded for instant startup.\n\nStart daemon now?",
                 entry.name
             ),
             "Start daemon",

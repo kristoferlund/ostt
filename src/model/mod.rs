@@ -476,7 +476,10 @@ fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: ratatui::layout::Rect, st
             list::declare(ctx, list_area);
         }
     }
-    if let (Some(id), Some(dialog)) = (state.mode.modal_id(), dialogs::dialog(state)) {
+    if let (Some(id), Some(dialog)) = (
+        state.mode.modal_id(),
+        dialogs::dialog(state, ctx.area().width),
+    ) {
         ctx.modal(id, dialog, ctx.area());
     }
 }
