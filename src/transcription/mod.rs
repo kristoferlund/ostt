@@ -10,6 +10,7 @@ pub mod daemon;
 pub mod daemon_client;
 pub(crate) mod engine;
 pub mod local_models;
+pub(crate) mod long_audio;
 pub mod model;
 pub mod provider;
 

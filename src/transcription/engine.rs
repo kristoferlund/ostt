@@ -7,11 +7,12 @@ use std::sync::Once;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use transcribe_cpp::{
-    Backend, CancelToken, Error, Feature, Model, ModelOptions, RunExtension, RunOptions,
+    Backend, CancelToken, Error, Feature, Model, ModelOptions, RunExtension, RunOptions, Session,
     StreamOptions, WhisperRunOptions,
 };
 
 use crate::transcription::local_models::ModelError;
+use crate::transcription::long_audio;
 
 /// Settings for one local transcription run, also sent to the daemon with each
 /// request. `#[serde(default)]` lets a daemon from another version accept it.
@@ -114,7 +115,8 @@ fn provider_for_arch(arch: &str) -> anyhow::Result<&'static str> {
     }
 }
 
-/// Transcribes 16 kHz mono samples with a loaded model.
+/// Transcribes 16 kHz mono samples with a loaded model. Audio longer than the
+/// model takes in one decode is transcribed in chunks split at pauses.
 pub(crate) fn transcribe(
     model: &Model,
     samples: &[f32],
@@ -125,8 +127,62 @@ pub(crate) fn transcribe(
         .map_err(|err| anyhow::anyhow!("Failed to create transcription session: {err}"))?;
     let arch = model.arch();
     let options = run_options(&arch, |feature| model.supports(feature), config);
-    let transcript = match session.run(samples, &options) {
-        Ok(transcript) => transcript,
+    let max_audio_ms = max_audio_ms(model)?;
+    let text = match long_audio::hard_chunk_limit(&arch, max_audio_ms) {
+        Some(limit) if samples.len() > limit => {
+            transcribe_in_chunks(&mut session, samples, limit, &options)?
+        }
+        _ => match run_once(&mut session, samples, &options) {
+            Ok(text) => text,
+            // The model reported a limit that ostt does not split for up front.
+            Err(err @ Error::InputTooLong(_)) => {
+                let Some(limit) = long_audio::chunk_limit(max_audio_ms) else {
+                    anyhow::bail!("Transcription failed: {err}");
+                };
+                tracing::warn!("{err}; transcribing in chunks instead");
+                transcribe_in_chunks(&mut session, samples, limit, &options)?
+            }
+            Err(err) => anyhow::bail!("Transcription failed: {err}"),
+        },
+    };
+    let text = text.trim();
+    if arch == "whisper" {
+        // Whisper invents text such as "[BLANK_AUDIO]" for silence.
+        return Ok(
+            crate::transcription::api::local::filter_obvious_hallucination(text)
+                .unwrap_or_default(),
+        );
+    }
+    Ok(text.to_string())
+}
+
+/// Transcribes `samples` as chunks of at most `limit` samples, split at pauses.
+fn transcribe_in_chunks(
+    session: &mut Session,
+    samples: &[f32],
+    limit: usize,
+    options: &RunOptions,
+) -> anyhow::Result<String> {
+    let chunks = long_audio::split_at_pauses(samples, limit);
+    tracing::info!(
+        "transcribing {:.1} s of audio in {} chunks",
+        samples.len() as f64 / 16_000.0,
+        chunks.len()
+    );
+    let texts = chunks
+        .into_iter()
+        .map(|chunk| {
+            run_once(session, chunk, options)
+                .map_err(|err| anyhow::anyhow!("Transcription failed: {err}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(long_audio::join_texts(texts.iter().map(String::as_str)))
+}
+
+/// Runs one decode and returns its text.
+fn run_once(session: &mut Session, samples: &[f32], options: &RunOptions) -> Result<String, Error> {
+    match session.run(samples, options) {
+        Ok(transcript) => Ok(transcript.text),
         // The engine stopped early but kept what it decoded; losing a whole
         // recording would be worse than returning an incomplete transcript.
         Err(
@@ -140,19 +196,18 @@ pub(crate) fn transcribe(
             }),
         ) => {
             tracing::warn!("returning partial transcript: {err}");
-            (**partial).clone()
+            Ok(partial.text.clone())
         }
-        Err(err) => anyhow::bail!("Transcription failed: {err}"),
-    };
-    let text = transcript.text.trim();
-    if arch == "whisper" {
-        // Whisper invents text such as "[BLANK_AUDIO]" for silence.
-        return Ok(
-            crate::transcription::api::local::filter_obvious_hallucination(text)
-                .unwrap_or_default(),
-        );
+        Err(err) => Err(err),
     }
-    Ok(text.to_string())
+}
+
+/// The longest audio the model takes in one decode, in ms; 0 for no limit.
+fn max_audio_ms(model: &Model) -> anyhow::Result<i64> {
+    let caps = model
+        .capabilities()
+        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
+    Ok(caps.max_audio_ms)
 }
 
 /// Incremental text snapshot published while streaming audio. Each snapshot
