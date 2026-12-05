@@ -6,11 +6,15 @@
 
 use super::output;
 use crate::process;
+use crate::transcription::engine::PartialTranscript;
 use crate::{config, history, transcription};
+use serde::Serialize;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::AsyncWriteExt;
 
 /// Default sample rate in Hz for raw PCM (`--input-format s16le`) input.
 pub const DEFAULT_PCM_SAMPLE_RATE: u32 = 16_000;
@@ -71,12 +75,236 @@ pub enum AudioInputFormat {
     S16le,
 }
 
+/// Output format for `ostt transcribe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscribeFormat {
+    Text,
+    Json,
+    Jsonl,
+}
+
+impl TranscribeFormat {
+    /// The `--format` flag, when it asks for JSON output.
+    pub(crate) fn json_flag(self) -> Option<&'static str> {
+        match self {
+            Self::Text => None,
+            Self::Json => Some("--format json"),
+            Self::Jsonl => Some("--format jsonl"),
+        }
+    }
+}
+
+/// JSONL event emitted on stdout by `ostt transcribe - --stream --format jsonl`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum StreamOutputEvent<'a> {
+    Partial {
+        committed: &'a str,
+        tentative: &'a str,
+    },
+    Final {
+        #[serde(flatten)]
+        result: &'a output::TranscriptionResult,
+    },
+}
+
+impl StreamOutputEvent<'_> {
+    fn line(&self) -> anyhow::Result<Vec<u8>> {
+        let mut line = serde_json::to_vec(self)?;
+        line.push(b'\n');
+        Ok(line)
+    }
+}
+
+/// The reader of a stream's stdout went away. There is no one left to report
+/// to, so the command ends quietly.
+#[derive(Debug, thiserror::Error)]
+#[error("stdout was closed")]
+struct StdoutClosed;
+
+fn stdout_error(err: std::io::Error) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        StdoutClosed.into()
+    } else {
+        err.into()
+    }
+}
+
+fn write_stream_final(result: &output::TranscriptionResult) -> anyhow::Result<()> {
+    let line = StreamOutputEvent::Final { result }.line()?;
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&line).map_err(stdout_error)?;
+    stdout.flush().map_err(stdout_error)
+}
+
+/// Chunk size (100 ms of 16 kHz mono s16le PCM) for streaming stdin reads.
+/// Smaller pipe writes (e.g. 20 ms = 640 bytes) are delivered immediately by `read()`.
+const STREAM_STDIN_CHUNK_BYTES: usize = 3200;
+
+/// How far the audio on stdin has got. A signal ends the audio only while it
+/// is arriving; before the first audio or after its end, it ends ostt.
+#[derive(Default)]
+struct StdinAudio {
+    started: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl StdinAudio {
+    fn is_arriving(&self) -> bool {
+        self.started.load(Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst)
+    }
+}
+
+fn read_s16le_stream<R: Read>(
+    mut reader: R,
+    tx: tokio::sync::mpsc::Sender<crate::transcription::api::local::PcmStreamItem>,
+    progress: &StdinAudio,
+) {
+    use crate::transcription::api::local::PcmStreamItem;
+
+    let mut buf = [0u8; STREAM_STDIN_CHUNK_BYTES];
+    let mut pending_byte: Option<u8> = None;
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let n = match read_chunk(&mut reader, &mut buf, "stdin") {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                progress.ended.store(true, Ordering::SeqCst);
+                let _ = tx.blocking_send(PcmStreamItem::Error(err));
+                return;
+            }
+        };
+        total_bytes = total_bytes.saturating_add(n as u64);
+
+        let mut out = Vec::with_capacity(n + usize::from(pending_byte.is_some()));
+        if let Some(prev) = pending_byte.take() {
+            out.push(prev);
+        }
+        out.extend_from_slice(&buf[..n]);
+        if !out.len().is_multiple_of(2) {
+            pending_byte = out.pop();
+        }
+        if !out.is_empty() {
+            progress.started.store(true, Ordering::SeqCst);
+            if tx.blocking_send(PcmStreamItem::Bytes(out)).is_err() {
+                return;
+            }
+        }
+    }
+
+    progress.ended.store(true, Ordering::SeqCst);
+    if total_bytes == 0 {
+        let _ = tx.blocking_send(PcmStreamItem::Error(anyhow::anyhow!(
+            "No audio data received from stdin."
+        )));
+        return;
+    }
+    if pending_byte.is_some() {
+        // Half a sample is no audio; losing the transcript over it would be worse.
+        tracing::warn!(
+            "Raw s16le PCM from stdin ended with an odd byte count ({total_bytes}); dropped the last byte."
+        );
+    }
+
+    let _ = tx.blocking_send(PcmStreamItem::Eof);
+}
+
+/// Streams 16 kHz mono s16le PCM from stdin through a local streaming model,
+/// printing `partial` events on stdout. Returns the final text and how long
+/// the model took to finish it after the end of audio.
+///
+/// While audio arrives, the first SIGINT, SIGTERM or SIGHUP ends the audio as
+/// EOF does, and a second one ends ostt. A signal while the stream opens,
+/// before any audio, or while the final text is being made ends ostt at once.
+async fn stream_stdin(
+    config: &transcription::TranscriptionConfig,
+) -> anyhow::Result<(String, u64)> {
+    tracing::info!("Streaming raw s16le PCM audio from stdin ({DEFAULT_PCM_SAMPLE_RATE} Hz, mono)");
+    let (pcm_tx, pcm_rx) = tokio::sync::mpsc::channel(32);
+    let progress = Arc::new(StdinAudio::default());
+    #[cfg(unix)]
+    let signals = tokio::spawn(end_audio_on_signal(
+        crate::process::group::EndSignals::register()?,
+        pcm_tx.clone(),
+        Arc::clone(&progress),
+    ));
+
+    let streamed = async {
+        let session = crate::transcription::api::local::open_stream(config)
+            .await
+            .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
+        // A detached OS thread rather than `spawn_blocking`: `#[tokio::main]`
+        // waits for blocking tasks on shutdown, and stdin may never close.
+        std::thread::Builder::new()
+            .name("ostt-stdin-pcm".to_string())
+            .spawn(move || read_s16le_stream(std::io::stdin().lock(), pcm_tx, &progress))
+            .map_err(|err| anyhow::anyhow!("Failed to spawn stdin audio reader thread: {err}"))?;
+
+        let mut stdout = tokio::io::stdout();
+        session
+            .run(pcm_rx, async |partial: &PartialTranscript| {
+                let line = StreamOutputEvent::Partial {
+                    committed: &partial.committed,
+                    tentative: &partial.tentative,
+                }
+                .line()?;
+                stdout.write_all(&line).await.map_err(stdout_error)?;
+                stdout.flush().await.map_err(stdout_error)
+            })
+            .await
+    }
+    .await;
+    // From here on, a signal ends ostt as usual.
+    #[cfg(unix)]
+    signals.abort();
+    let streamed = streamed?;
+    Ok((streamed.text, output::elapsed_ms(streamed.audio_ended)))
+}
+
+/// Ends the audio on the first end signal while it arrives, and ostt on any
+/// other signal.
+#[cfg(unix)]
+async fn end_audio_on_signal(
+    ending: crate::process::group::EndSignals,
+    pcm: tokio::sync::mpsc::Sender<crate::transcription::api::local::PcmStreamItem>,
+    progress: Arc<StdinAudio>,
+) {
+    let mut signal = ending.recv().await;
+    if progress.is_arriving() {
+        tracing::info!("Signal {signal}: ending the audio stream");
+        tokio::select! {
+            _ = pcm.send(crate::transcription::api::local::PcmStreamItem::Eof) => {}
+            again = ending.recv() => crate::process::group::terminate_by_signal(again, || {}),
+        }
+        signal = ending.recv().await;
+        tracing::warn!("Signal {signal} again: aborting the stream");
+    } else {
+        tracing::warn!("Signal {signal} with no audio arriving: aborting the stream");
+    }
+    crate::process::group::terminate_by_signal(signal, || {})
+}
+
 /// Handles transcription of a pre-recorded audio file or audio read from stdin.
 ///
 /// Transcribes the given audio file (or stdin when `file` is `-`) using the
 /// currently configured provider and model. Supports the same output options as
-/// `record` and `retry`.
+/// `record` and `retry`. A stream whose stdout reader goes away ends quietly.
 pub async fn handle_transcribe(
+    config_data: &config::OsttConfig,
+    options: TranscribeOptions<'_>,
+) -> Result<(), anyhow::Error> {
+    match transcribe(config_data, options).await {
+        Err(err) if err.is::<StdoutClosed>() => {
+            tracing::info!("stdout was closed; ending quietly");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+async fn transcribe(
     config_data: &config::OsttConfig,
     options: TranscribeOptions<'_>,
 ) -> Result<(), anyhow::Error> {
@@ -86,6 +314,7 @@ pub async fn handle_transcribe(
         file,
         input_format,
         sample_rate,
+        stream,
         clipboard,
         paste,
         output_file,
@@ -93,35 +322,31 @@ pub async fn handle_transcribe(
         attachment,
         model_override,
         param_overrides,
-        json,
+        format,
     } = options;
 
-    output::reject_picker_for_json(json, process.as_deref())?;
+    // Argument combinations, e.g. the action picker with JSON output, are
+    // rejected with the command line (`validate_cli`).
     let from_stdin = file == Path::new("-");
-    if from_stdin && process.as_deref() == Some("") {
-        return Err(crate::error::InvalidArguments::usage(
-            "Cannot combine stdin audio ('-') with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'.",
-        )
-        .into());
-    }
-    if sample_rate.is_some() && input_format.is_none() {
-        return Err(crate::error::InvalidArguments::usage(
-            "--sample-rate requires --input-format.",
-        )
-        .into());
-    }
-    if sample_rate.is_some_and(|rate| rate == 0 || rate > MAX_PCM_SAMPLE_RATE) {
-        return Err(crate::error::InvalidArguments::usage(format!(
-            "Sample rate must be between 1 and {MAX_PCM_SAMPLE_RATE} Hz."
-        ))
-        .into());
-    }
 
     process::check_requested_action(&config_data.process, process.as_deref())?;
 
     // Validate the input file exists before loading model context (matches existing behavior).
     if !from_stdin && !file.exists() {
         return Err(crate::error::AudioFileNotFound(file).into());
+    }
+
+    if stream {
+        // Before credentials: a cloud model fails for not streaming, whatever its key.
+        let (selected, provider) =
+            transcription::selected_provider(config_data, model_override.clone())?;
+        if !provider.is_local() {
+            return Err(crate::error::StreamingNotSupported(format!(
+                "Model '{}/{}' does not support streaming transcription. Streaming requires a local model with streaming support.",
+                selected.provider_id, selected.model_id
+            ))
+            .into());
+        }
     }
 
     let context = transcription::build_context(config_data, model_override, param_overrides)?;
@@ -144,7 +369,9 @@ pub async fn handle_transcribe(
         )?;
     }
 
-    let (text, transcription_ms) = if use_temp_audio {
+    let (text, transcription_ms) = if stream {
+        stream_stdin(&context.config).await?
+    } else if use_temp_audio {
         prepare_and_transcribe_temp_audio(
             &context.config,
             file,
@@ -186,16 +413,26 @@ pub async fn handle_transcribe(
         &outcome,
     );
     let has_explicit_target = output_file.is_some() || clipboard || paste;
-    output::deliver_transcription_result(result, outcome, json, has_explicit_target, |text| {
-        output::write_text(
-            text,
-            output_file,
-            clipboard,
-            paste,
-            &config_data.output.paste,
-            "Output text",
-        )
-    })
+    output::deliver_transcription_result_with_json_writer(
+        result,
+        outcome,
+        format.json_flag().is_some(),
+        has_explicit_target,
+        |text| {
+            output::write_text(
+                text,
+                output_file,
+                clipboard,
+                paste,
+                &config_data.output.paste,
+                "Output text",
+            )
+        },
+        |result| match format {
+            TranscribeFormat::Jsonl => write_stream_final(result),
+            _ => output::write_json_stdout(result),
+        },
+    )
 }
 
 async fn prepare_and_transcribe_temp_audio(
@@ -660,6 +897,7 @@ pub struct TranscribeOptions<'a> {
     pub file: PathBuf,
     pub input_format: Option<AudioInputFormat>,
     pub sample_rate: Option<u32>,
+    pub stream: bool,
     pub clipboard: bool,
     pub paste: bool,
     pub output_file: Option<String>,
@@ -667,7 +905,7 @@ pub struct TranscribeOptions<'a> {
     pub attachment: Option<&'a Path>,
     pub model_override: Option<config::SelectedModel>,
     pub param_overrides: &'a [String],
-    pub json: bool,
+    pub format: TranscribeFormat,
 }
 
 #[cfg(test)]
@@ -1026,5 +1264,80 @@ mod tests {
             source.exists(),
             "the user's source file must never be removed"
         );
+    }
+
+    #[test]
+    fn stream_final_line_is_the_json_result_plus_event_on_one_line() {
+        let model = config::SelectedModel {
+            provider_id: "parakeet".to_string(),
+            model_id: "nemotron-3.5-asr-streaming-0.6b".to_string(),
+        };
+        let outcome = crate::process::ProcessOutcome::NotRun;
+        let result =
+            output::TranscriptionResult::new(&model, "Hej då.".into(), Some(413), 85, &outcome);
+        let line = StreamOutputEvent::Final { result: &result }.line().unwrap();
+        assert_eq!(line.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert!(line.ends_with(b"\n"));
+        let mut expected = serde_json::to_value(&result).unwrap();
+        expected["event"] = "final".into();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn read_s16le_stream_splits_across_odd_chunk_boundaries_rejects_empty_and_drops_a_dangling_byte(
+    ) {
+        use crate::transcription::api::local::PcmStreamItem;
+
+        // 3-byte chunks over 6 bytes -> reassembles into even-length frames + Eof.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let progress = StdinAudio::default();
+        read_s16le_stream(ChunkedReader::new(&[1, 2, 3, 4, 5, 6], 3), tx, &progress);
+        assert!(progress.started.load(Ordering::SeqCst) && progress.ended.load(Ordering::SeqCst));
+        let mut collected = Vec::new();
+        let mut saw_eof = false;
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                PcmStreamItem::Bytes(bytes) => {
+                    assert_eq!(bytes.len() % 2, 0);
+                    collected.extend_from_slice(&bytes);
+                }
+                PcmStreamItem::Eof => saw_eof = true,
+                PcmStreamItem::Error(err) => panic!("unexpected error: {err}"),
+            }
+        }
+        assert!(saw_eof);
+        assert_eq!(collected, [1, 2, 3, 4, 5, 6]);
+
+        // Empty stream emits an Error.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let progress = StdinAudio::default();
+        read_s16le_stream(&[][..], tx, &progress);
+        assert!(!progress.started.load(Ordering::SeqCst) && progress.ended.load(Ordering::SeqCst));
+        match rx.try_recv().unwrap() {
+            PcmStreamItem::Error(err) => assert!(err.to_string().contains("No audio data")),
+            _ => panic!("expected empty stream error"),
+        }
+
+        // A dangling odd byte at EOF is dropped; the audio before it still ends normally.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        read_s16le_stream(
+            ChunkedReader::new(&[1, 2, 3], 2),
+            tx,
+            &StdinAudio::default(),
+        );
+        let mut collected = Vec::new();
+        let mut saw_eof = false;
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                PcmStreamItem::Bytes(bytes) => collected.extend_from_slice(&bytes),
+                PcmStreamItem::Eof => saw_eof = true,
+                PcmStreamItem::Error(err) => panic!("unexpected error: {err}"),
+            }
+        }
+        assert!(saw_eof);
+        assert_eq!(collected, [1, 2]);
     }
 }

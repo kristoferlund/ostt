@@ -39,6 +39,8 @@ pub enum ErrorKind {
     AudioDevice,
     ProviderError,
     ProcessFailed,
+    StreamingNotSupported,
+    DaemonBusy,
     InvalidArguments,
     Other,
 }
@@ -92,6 +94,17 @@ impl AudioDeviceError {
 #[derive(Debug, thiserror::Error)]
 #[error("Transcription failed")]
 pub struct ProviderError(#[source] pub anyhow::Error);
+
+/// Streaming transcription was requested, but the selected model does not support it.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StreamingNotSupported(pub String);
+
+/// The local daemon's model is in use by a stream, or a stream was requested
+/// while the model was in use.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DaemonBusy(pub String);
 
 /// Invalid CLI flags, option combinations, or parameter values.
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +185,12 @@ pub fn classify(err: &anyhow::Error) -> ErrorKind {
         }
         if cause.is::<AudioDeviceError>() {
             return ErrorKind::AudioDevice;
+        }
+        if cause.is::<StreamingNotSupported>() {
+            return ErrorKind::StreamingNotSupported;
+        }
+        if cause.is::<DaemonBusy>() {
+            return ErrorKind::DaemonBusy;
         }
         if cause.is::<InvalidArguments>() {
             return ErrorKind::InvalidArguments;
@@ -294,6 +313,16 @@ mod tests {
             (
                 anyhow::Error::new(ProcessingFailed(anyhow::anyhow!("agent failed"))),
                 ErrorKind::ProcessFailed,
+            ),
+            (
+                anyhow::Error::new(ProviderError(
+                    StreamingNotSupported("model does not stream".into()).into(),
+                )),
+                ErrorKind::StreamingNotSupported,
+            ),
+            (
+                anyhow::Error::new(ProviderError(DaemonBusy("busy".into()).into())),
+                ErrorKind::DaemonBusy,
             ),
             (
                 anyhow::Error::new(InvalidArguments::usage("bad flag")),

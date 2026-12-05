@@ -15,7 +15,7 @@ pub mod provider;
 
 pub use animation::TranscriptionAnimation;
 pub use api::{transcribe, TranscriptionConfig, TranscriptionResponse};
-pub(crate) use context::{build_context, build_preflight_context};
+pub(crate) use context::{build_context, build_preflight_context, selected_provider};
 pub use model::{all_models, find_model, models_for_provider, ModelOptionKind, ModelSpec};
 pub use provider::TranscriptionProvider;
 
@@ -25,14 +25,7 @@ pub fn config_for_selected_model(
     keywords: Vec<String>,
     params: indexmap::IndexMap<String, crate::config::ModelOptionValue>,
 ) -> anyhow::Result<TranscriptionConfig> {
-    let provider =
-        TranscriptionProvider::from_id(&selected_model.provider_id).ok_or_else(|| {
-            crate::error::ModelNotFound(format!(
-                "Unknown provider '{}'. Supported providers: {}.",
-                selected_model.provider_id,
-                TranscriptionProvider::supported_ids().join(", ")
-            ))
-        })?;
+    let provider = provider_for(selected_model)?;
 
     if provider.is_local() {
         return Ok(TranscriptionConfig::new_local(
@@ -92,6 +85,19 @@ pub fn config_for_selected_model(
     );
     config.timeout_secs = resolved_timeout;
     Ok(config)
+}
+
+pub(crate) fn provider_for(
+    selected_model: &crate::config::SelectedModel,
+) -> anyhow::Result<TranscriptionProvider> {
+    TranscriptionProvider::from_id(&selected_model.provider_id).ok_or_else(|| {
+        crate::error::ModelNotFound(format!(
+            "Unknown provider '{}'. Supported providers: {}.",
+            selected_model.provider_id,
+            TranscriptionProvider::supported_ids().join(", ")
+        ))
+        .into()
+    })
 }
 
 /// Resolves `timeout_secs` hierarchically: model-specific override first, then
