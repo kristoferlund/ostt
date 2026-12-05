@@ -5,6 +5,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 
 use super::types::ModelEntry;
 use crate::transcription::local_models::{full_model_id, model_destination};
+use crate::transcription::TranscriptionProvider;
 
 pub(super) fn paragraph(entry: &ModelEntry) -> Paragraph<'static> {
     let path = model_destination(&entry.registry_entry())
@@ -33,10 +34,16 @@ pub(super) fn paragraph(entry: &ModelEntry) -> Paragraph<'static> {
             }
         )),
         Line::from(format!("Url: {}", entry.url)),
-        Line::from(format!(
+    ];
+    // Streaming means `ostt transcribe - --stream`, which only local models
+    // support, so cloud models, realtime ones included, do not show it.
+    if TranscriptionProvider::is_local_id(&entry.provider_id) {
+        lines.push(Line::from(format!(
             "Streaming: {}",
             if entry.streaming { "Yes" } else { "No" }
-        )),
+        )));
+    }
+    lines.extend([
         Line::from(format!(
             "Downloaded: {}",
             if entry.is_downloaded { "Yes" } else { "No" }
@@ -45,7 +52,7 @@ pub(super) fn paragraph(entry: &ModelEntry) -> Paragraph<'static> {
             "Active: {}",
             if entry.is_active { "Yes" } else { "No" }
         )),
-    ];
+    ]);
     if entry.is_downloaded {
         lines.push(Line::from(format!("Local path: {path}")));
     }

@@ -114,7 +114,7 @@ Other programs can rely on:
 - **Errors** on stderr:
   - Without `--format json` or `--format jsonl`: starts with `Error: ` and is followed by the causes (`Caused by:`); a command line that cannot be parsed starts with `error: ` instead.
   - With `--format json` or `--format jsonl`: one JSON object on stderr, `{"error": {"kind": "...", "message": "...", "causes": [...]}}`, where `kind` is one of `no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `streaming_not_supported`, `daemon_busy`, `invalid_arguments`, or `other`.
-- **JSON lists** with `--format json`, an empty list when there is nothing to list:
+- **JSON lists** with `--format json`, an empty list when there is nothing to list. `streaming` means the model supports `ostt transcribe - --stream`, and is always `false` for cloud and external models:
   - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), `prompt_in_args`, and `error` when the action's agent is unknown or not valid.
   - `ostt agent list`: `id`, `name`, `installed`, `path`, `images`, `prompt_in_args`, `builtin`; an agent defined but not valid has `id`, `name` and `error`.
   - `ostt model list`: `provider`, `model`, `name`, `installed`, `active`, `local`, `streaming`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id`, `recommended_hardware` (`installed`, `size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
