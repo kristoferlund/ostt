@@ -43,8 +43,10 @@ pub(crate) const MAX_REQUEST_FRAME_BYTES: usize = 1024 * 1024;
 /// Per-read/write framing timeout so a stalled client cannot wedge the daemon.
 const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a stream waits on its client, for the next audio frame or for it
-/// to take an event, before giving up on it.
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// to take an event, before giving up on it. A recorder sends audio all the
+/// time, silence included, so a client this quiet is gone; meanwhile the
+/// stream holds the model and other requests are refused as busy.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `error_kind` values of failed responses and stream `error` events.
 pub(crate) mod error_kind {
