@@ -2231,4 +2231,20 @@ mod tests {
         let cli = Cli::try_parse_from(["ostt", "transcribe", "-", "-p"]).expect("parse cli");
         assert!(validate_cli(&cli).is_err());
     }
+
+    /// The handlers rely on this check alone.
+    #[test]
+    fn json_output_with_the_action_picker_is_rejected_for_every_command() {
+        for args in [
+            &["ostt", "-p", "--format", "json"][..],
+            &["ostt", "record", "-p", "--format", "json"],
+            &["ostt", "retry", "-p", "--format", "json"],
+            &["ostt", "transcribe", "a.wav", "-p", "--format", "json"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parse cli");
+            let err = validate_cli(&cli).expect_err("picker with JSON must be rejected");
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+            assert!(err.to_string().contains("--format json"), "{args:?}: {err}");
+        }
+    }
 }

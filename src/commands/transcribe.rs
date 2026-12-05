@@ -325,8 +325,8 @@ async fn transcribe(
         format,
     } = options;
 
-    // The other argument combinations are validated with the command line.
-    output::reject_picker_for_json(format.json_flag(), process.as_deref())?;
+    // Argument combinations, e.g. the action picker with JSON output, are
+    // rejected with the command line (`validate_cli`).
     let from_stdin = file == Path::new("-");
 
     process::check_requested_action(&config_data.process, process.as_deref())?;

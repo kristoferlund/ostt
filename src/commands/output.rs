@@ -96,21 +96,6 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Rejects the interactive action picker when `json_flag` (e.g. `--format
-/// json`) asks for JSON output.
-pub(crate) fn reject_picker_for_json(
-    json_flag: Option<&str>,
-    process: Option<&str>,
-) -> anyhow::Result<()> {
-    if let Some(flag) = json_flag.filter(|_| process == Some("")) {
-        return Err(crate::error::InvalidArguments::usage(format!(
-            "Cannot combine {flag} with the interactive action picker (-p without an action). Pass an action ID, e.g. '-p clean'."
-        ))
-        .into());
-    }
-    Ok(())
-}
-
 pub(crate) fn write_json_stdout(result: &TranscriptionResult) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     writeln!(stdout, "{}", serde_json::to_string_pretty(result)?)?;

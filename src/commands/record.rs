@@ -33,7 +33,6 @@ pub async fn handle_record(config: &OsttConfig, options: RecordOptions<'_>) -> a
         param_overrides,
         json,
     } = options;
-    super::output::reject_picker_for_json(json.then_some("--format json"), process.as_deref())?;
     tracing::info!("=== ostt Audio Recorder Started ===");
     tracing::info!(
         "Configuration loaded: device={}, peak_threshold={}%, reference_level={}",
@@ -1388,26 +1387,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state, (true, true));
-    }
-
-    #[tokio::test]
-    async fn handle_record_rejects_action_picker_with_json_before_opening_tui() {
-        let config = OsttConfig::default();
-        let err = handle_record(
-            &config,
-            RecordOptions {
-                clipboard: false,
-                paste: false,
-                output_file: None,
-                process: Some(String::new()),
-                attachment: None,
-                model_override: None,
-                param_overrides: &[],
-                json: true,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("--format json"), "{err}");
     }
 }
