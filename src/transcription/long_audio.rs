@@ -3,7 +3,11 @@
 //! Some model families take a bounded amount of audio per decode: Moonshine
 //! Streaming positions each 20 ms encoder frame in a 4096-entry table, so it
 //! takes at most 81.92 s. Batch transcription splits longer audio into chunks
-//! at quiet points, transcribes each one separately and joins the texts.
+//! at quiet points, and a stream rolls over to a new native stream at a pause
+//! well before the limit. Each piece is transcribed separately and the texts
+//! are joined.
+
+use crate::transcription::engine::PartialTranscript;
 
 const SAMPLES_PER_MS: usize = 16;
 
@@ -22,6 +26,11 @@ const MIN_CHUNK: usize = 2 * QUIET_WINDOW;
 /// How far back from a chunk's longest length its batch cut may move to find a
 /// pause.
 const QUIET_SEARCH: usize = 20_000 * SAMPLES_PER_MS;
+
+/// A stream segment rolls over at the first pause after this length. A
+/// Moonshine Streaming partial re-decodes its whole segment, so shorter
+/// segments keep a stream's partials fast.
+const STREAM_SEGMENT: usize = 30_000 * SAMPLES_PER_MS;
 
 /// The longest audio, in 16 kHz samples, to give one decode of a model that
 /// reports `max_audio_ms`, or `None` when it reports no limit (or one too
@@ -85,6 +94,117 @@ pub(crate) fn join_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> String
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Decides where a stream rolls over to a new segment: at the first quiet
+/// 100 ms window once the segment is 30 seconds long, and at the chunk limit
+/// at the latest. A window counts as quiet when it is no louder than the
+/// quietest tenth of the segment's first 30 seconds, which adapts to the
+/// microphone's noise floor; a 30-second segment of speech has more than that
+/// in pauses.
+#[derive(Debug)]
+pub(crate) struct StreamSegmenter {
+    limit: usize,
+    soft_limit: usize,
+    /// Samples in the current segment.
+    len: usize,
+    /// Sum of squares and length of the current, incomplete window.
+    window_sum: f32,
+    window_len: usize,
+    /// Energies of the segment's windows up to `soft_limit`.
+    energies: Vec<f32>,
+    /// The quiet level, set once the segment passes `soft_limit`.
+    quiet_level: Option<f32>,
+}
+
+impl StreamSegmenter {
+    /// A segmenter for segments of at most `limit` samples (see
+    /// [`hard_chunk_limit`]).
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            soft_limit: STREAM_SEGMENT.min(limit / 2),
+            len: 0,
+            window_sum: 0.0,
+            window_len: 0,
+            energies: Vec::new(),
+            quiet_level: None,
+        }
+    }
+
+    /// Takes the next `samples` of the stream. Returns how many of them end
+    /// the current segment when it should roll over after them, or `None`
+    /// when they all belong to it. The samples after a rollover start a new
+    /// segment and must be passed in again.
+    pub(crate) fn take(&mut self, samples: &[f32]) -> Option<usize> {
+        for (index, sample) in samples.iter().enumerate() {
+            self.len += 1;
+            self.window_sum += sample * sample;
+            self.window_len += 1;
+            if self.len >= self.limit
+                || (self.window_len == QUIET_WINDOW && self.window_ends_quiet())
+            {
+                *self = Self::new(self.limit);
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
+    /// Closes the complete current window; true when the segment should roll
+    /// over after it.
+    fn window_ends_quiet(&mut self) -> bool {
+        let energy = self.window_sum / QUIET_WINDOW as f32;
+        self.window_sum = 0.0;
+        self.window_len = 0;
+        if self.len <= self.soft_limit {
+            self.energies.push(energy);
+            return false;
+        }
+        let energies = &mut self.energies;
+        let quiet_level = *self.quiet_level.get_or_insert_with(|| {
+            if energies.is_empty() {
+                return f32::INFINITY;
+            }
+            let tenth = energies.len() / 10;
+            *energies.select_nth_unstable_by(tenth, f32::total_cmp).1
+        });
+        energy <= quiet_level
+    }
+}
+
+/// The text of a stream made of consecutive native segments. Partials stay
+/// cumulative across segments: the finished segments' text leads `committed`.
+#[derive(Debug, Default)]
+pub(crate) struct SegmentedText {
+    finished: String,
+}
+
+impl SegmentedText {
+    /// Adds the final text of a finished segment.
+    pub(crate) fn finish_segment(&mut self, text: &str) {
+        self.finished = join_texts([self.finished.as_str(), text]);
+    }
+
+    /// The whole stream's partial, given the current segment's.
+    pub(crate) fn partial(&self, committed: String, tentative: String) -> PartialTranscript {
+        let committed = if self.finished.is_empty() {
+            committed
+        } else if committed.trim().is_empty() {
+            self.finished.clone()
+        } else {
+            format!("{} {}", self.finished, committed.trim_start())
+        };
+        PartialTranscript {
+            committed,
+            tentative,
+        }
+    }
+
+    /// The final transcript of the stream.
+    pub(crate) fn into_text(self) -> String {
+        self.finished
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +295,99 @@ mod tests {
             "And so, my fellow Americans"
         );
         assert_eq!(join_texts([""; 3]), "");
+    }
+
+    /// Feeds `audio` to `segmenter` in `chunk`-sample pieces and returns the
+    /// segment lengths, the last one unfinished.
+    fn segment_lengths(segmenter: &mut StreamSegmenter, audio: &[f32], chunk: usize) -> Vec<usize> {
+        let mut lengths = vec![0];
+        for mut piece in audio.chunks(chunk) {
+            while let Some(taken) = segmenter.take(piece) {
+                *lengths.last_mut().unwrap() += taken;
+                lengths.push(0);
+                piece = &piece[taken..];
+            }
+            *lengths.last_mut().unwrap() += piece.len();
+        }
+        lengths
+    }
+
+    #[test]
+    fn a_stream_rolls_over_at_the_first_pause_after_thirty_seconds() {
+        // Pauses before 30 s set the quiet level; the one at 40 s is the
+        // first after it.
+        let mut audio = Vec::new();
+        for _ in 0..6 {
+            audio.extend(speech(4.0));
+            audio.extend(pause(1.0));
+        }
+        audio.extend(speech(10.0));
+        audio.extend(pause(0.5));
+        audio.extend(speech(5.0));
+        let limit = hard_chunk_limit("moonshine_streaming", 81_920).unwrap();
+        // Odd piece sizes, as audio arrives from a pipe.
+        let lengths = segment_lengths(&mut StreamSegmenter::new(limit), &audio, 1234);
+        assert_eq!(lengths.len(), 2, "{lengths:?}");
+        assert!(
+            (40 * SECOND..(40.5 * SECOND as f32) as usize).contains(&lengths[0]),
+            "rolled over at {} s, outside the pause",
+            lengths[0] as f32 / SECOND as f32
+        );
+        assert_eq!(lengths.iter().sum::<usize>(), audio.len());
+    }
+
+    #[test]
+    fn a_stream_never_runs_past_the_limit() {
+        let audio = speech(200.0);
+        let limit = hard_chunk_limit("moonshine_streaming", 81_920).unwrap();
+        let lengths = segment_lengths(&mut StreamSegmenter::new(limit), &audio, 3200);
+        // Steady sound has no pause, so a segment ends at one of its quietest
+        // windows after 30 s, and never past the limit.
+        assert!(lengths.iter().all(|&len| len <= limit), "{lengths:?}");
+        assert_eq!(lengths.iter().sum::<usize>(), audio.len());
+    }
+
+    #[test]
+    fn a_stream_of_loud_speech_after_quiet_speech_is_cut_at_the_limit() {
+        // Quiet speech sets a low quiet level that the loud speech never
+        // reaches, so only the limit ends the segment.
+        let quiet: Vec<f32> = speech(30.0).iter().map(|s| s * 0.01).collect();
+        let audio = concat(&[quiet, speech(70.0)]);
+        let limit = hard_chunk_limit("moonshine_streaming", 81_920).unwrap();
+        let lengths = segment_lengths(&mut StreamSegmenter::new(limit), &audio, 4096);
+        assert_eq!(lengths[0], limit, "{lengths:?}");
+    }
+
+    #[test]
+    fn partials_stay_cumulative_across_segments() {
+        let mut text = SegmentedText::default();
+        // The first segment's partials are the native ones, unchanged.
+        assert_eq!(
+            text.partial("And so".into(), " my".into()),
+            PartialTranscript {
+                committed: "And so".into(),
+                tentative: " my".into()
+            }
+        );
+        text.finish_segment(" And so, my fellow Americans, ");
+        // A new segment that has no text yet still shows the earlier text.
+        assert_eq!(
+            text.partial(String::new(), String::new()).committed,
+            "And so, my fellow Americans,"
+        );
+        assert_eq!(
+            text.partial(" ask not".into(), " what".into()),
+            PartialTranscript {
+                committed: "And so, my fellow Americans, ask not".into(),
+                tentative: " what".into()
+            }
+        );
+        // A silent segment adds nothing.
+        text.finish_segment("");
+        text.finish_segment("ask not what your country can do for you.");
+        assert_eq!(
+            text.into_text(),
+            "And so, my fellow Americans, ask not what your country can do for you."
+        );
     }
 }

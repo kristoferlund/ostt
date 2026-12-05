@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use transcribe_cpp::{
     Backend, CancelToken, Error, Feature, Model, ModelOptions, RunExtension, RunOptions, Session,
-    StreamOptions, WhisperRunOptions,
+    Stream, StreamOptions, WhisperRunOptions,
 };
 
 use crate::transcription::local_models::ModelError;
-use crate::transcription::long_audio;
+use crate::transcription::long_audio::{self, SegmentedText, StreamSegmenter};
 
 /// Settings for one local transcription run, also sent to the daemon with each
 /// request. `#[serde(default)]` lets a daemon from another version accept it.
@@ -320,6 +320,10 @@ pub(crate) async fn start_stream(
 /// Runs a streaming session on `model` until [`StreamInput::End`] and returns
 /// the final transcript. Sends `ready` once the native stream has begun, and
 /// publishes each change of the text to `partial` without blocking.
+///
+/// A model with a hard input limit streams in segments: at a pause after
+/// about 30 seconds, and before the limit at the latest, the native stream is
+/// finalized and a new one begun on the same session.
 fn run_stream(
     model: &Model,
     model_display: &str,
@@ -329,40 +333,45 @@ fn run_stream(
     ready: oneshot::Sender<()>,
     partial: &watch::Sender<PartialTranscript>,
 ) -> anyhow::Result<String> {
-    let not_supported = || {
-        anyhow::Error::new(crate::error::StreamingNotSupported(format!(
-            "Model '{model_display}' does not support streaming transcription."
-        )))
-    };
     if !supports_streaming(model)? {
-        return Err(not_supported());
+        return Err(streaming_not_supported(model_display));
     }
 
     let mut session = model
         .session()
         .map_err(|err| anyhow::anyhow!("Failed to create transcription session: {err}"))?;
     session.set_cancel_token(cancel);
-    let run_opts = run_options(&model.arch(), |feature| model.supports(feature), config);
-    let mut stream = session
-        .stream(&run_opts, &StreamOptions::default())
-        .map_err(|err| match err {
-            Error::NotImplemented(_) => not_supported(),
-            other => anyhow::anyhow!("Failed to start streaming transcription: {other}"),
-        })?;
+    let arch = model.arch();
+    let run_opts = run_options(&arch, |feature| model.supports(feature), config);
+    let mut segmenter =
+        long_audio::hard_chunk_limit(&arch, max_audio_ms(model)?).map(StreamSegmenter::new);
+    let mut text = SegmentedText::default();
+    let mut stream = begin_stream(&mut session, &run_opts, model_display)?;
     let _ = ready.send(());
 
     loop {
         match audio.blocking_recv() {
             Some(StreamInput::Audio(samples)) => {
-                let update = stream
-                    .feed(&samples)
-                    .map_err(|err| anyhow::anyhow!("Streaming transcription failed: {err}"))?;
-                if update.committed_changed || update.tentative_changed {
-                    let text = stream.text();
-                    partial.send_replace(PartialTranscript {
-                        committed: text.committed,
-                        tentative: text.tentative,
-                    });
+                let mut rest = samples.as_slice();
+                while !rest.is_empty() {
+                    let rollover = segmenter.as_mut().and_then(|s| s.take(rest));
+                    let (segment_audio, next) = rest.split_at(rollover.unwrap_or(rest.len()));
+                    rest = next;
+                    let update = stream
+                        .feed(segment_audio)
+                        .map_err(|err| anyhow::anyhow!("Streaming transcription failed: {err}"))?;
+                    if update.committed_changed || update.tentative_changed {
+                        let current = stream.text();
+                        partial.send_replace(text.partial(current.committed, current.tentative));
+                    }
+                    if rollover.is_some() {
+                        text.finish_segment(&finalize(&mut stream)?);
+                        drop(stream);
+                        warn_if_truncated(&session);
+                        tracing::debug!("streaming: rolled over to a new segment");
+                        partial.send_replace(text.partial(String::new(), String::new()));
+                        stream = begin_stream(&mut session, &run_opts, model_display)?;
+                    }
                 }
             }
             Some(StreamInput::End) => break,
@@ -370,13 +379,52 @@ fn run_stream(
         }
     }
 
+    text.finish_segment(&finalize(&mut stream)?);
+    drop(stream);
+    warn_if_truncated(&session);
+    Ok(text.into_text())
+}
+
+/// Begins a native stream on `session`.
+fn begin_stream<'s>(
+    session: &'s mut Session,
+    run_opts: &RunOptions,
+    model_display: &str,
+) -> anyhow::Result<Stream<'s>> {
+    session
+        .stream(run_opts, &StreamOptions::default())
+        .map_err(|err| match err {
+            Error::NotImplemented(_) => streaming_not_supported(model_display),
+            other => anyhow::anyhow!("Failed to start streaming transcription: {other}"),
+        })
+}
+
+fn streaming_not_supported(model_display: &str) -> anyhow::Error {
+    anyhow::Error::new(crate::error::StreamingNotSupported(format!(
+        "Model '{model_display}' does not support streaming transcription."
+    )))
+}
+
+/// Ends a native stream and returns its final text.
+fn finalize(stream: &mut Stream<'_>) -> anyhow::Result<String> {
     stream
         .finalize()
         .map_err(|err| anyhow::anyhow!("Failed to finalize streaming transcription: {err}"))?;
     // `committed` is only ever appended to, so it can drift from the model's
     // authoritative full text (F0 saw "America," vs "Americans,"); `full` is
     // the transcript.
-    Ok(stream.text().full.trim().to_string())
+    Ok(stream.text().full)
+}
+
+/// Logs when the session's last stream stopped transcribing before the end
+/// of its audio, so a shortened transcript is never silent.
+fn warn_if_truncated(session: &Session) {
+    if session.was_truncated() {
+        tracing::warn!(
+            "streaming: a segment's transcript is incomplete: the model reached its input \
+             limit, its output budget, or began repeating itself"
+        );
+    }
 }
 
 /// Describes the backend and device a loaded model runs on, for logs and status.

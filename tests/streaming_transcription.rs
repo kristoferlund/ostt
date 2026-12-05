@@ -1118,7 +1118,24 @@ command = "echo 'action failed' >&2; exit 1"
     }
 
     /// Before the fix, transcribe.cpp aborted the process on this; with only
-    /// its 0.4.1 cap, it failed with "input too long".
+    /// its 0.4.1 cap, a stream dropped the speech.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a streaming model; set OSTT_TEST_STREAMING_MODEL and OSTT_TEST_STREAMING_PCM"]
+    async fn a_stream_longer_than_the_model_limit_is_transcribed_in_full_with_a_real_model() {
+        let (env, pcm, long) = long_audio_env();
+        let out = env.run(&STREAM_ARGS, &pcm).await;
+        assert_success(&out);
+        let once = word_count(&split_events(&parse_jsonl(&out.stdout)).1["text"]);
+
+        let out = env.run(&STREAM_ARGS, &long).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let last = split_events(&lines).1;
+        assert!(word_count(&last["text"]) + 2 >= once, "{last}");
+    }
+
+    /// The batch counterpart: before the fix, transcribe.cpp aborted the
+    /// process; with only its 0.4.1 cap, it failed with "input too long".
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "needs a streaming model; set OSTT_TEST_STREAMING_MODEL and OSTT_TEST_STREAMING_PCM"]
     async fn a_recording_longer_than_the_model_limit_is_transcribed_in_full_with_a_real_model() {
