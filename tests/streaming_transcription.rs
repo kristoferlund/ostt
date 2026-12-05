@@ -945,7 +945,7 @@ command = "echo 'action failed' >&2; exit 1"
         let mut child = env.spawn(&STREAM_ARGS);
         let mut stdin = child.stdin.take().unwrap();
         // Writes below POSIX PIPE_BUF (512 bytes on macOS) arrive as one frame
-        // each, so the second write always produces a second partial.
+        // each, so every write produces a new partial.
         stdin.write_all(&sample_pcm_bytes(64)).unwrap();
 
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -956,9 +956,23 @@ command = "echo 'action failed' >&2; exit 1"
             "chunk-1"
         );
         drop(stdout);
-        let _ = stdin.write_all(&sample_pcm_bytes(64));
 
-        let status = wait_exit(&mut child, Duration::from_secs(5)).await;
+        // Keep the audio coming, as a recorder would. A child that another
+        // test in this process spawns at this moment holds a copy of the read
+        // end until it calls exec, so one write may still succeed; a later
+        // one fails.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("ostt did not exit after its stdout was closed");
+            }
+            let _ = stdin.write_all(&sample_pcm_bytes(64));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         drop(stdin);
         assert_eq!(status.code(), Some(0));
         let mut stderr = Vec::new();
