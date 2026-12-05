@@ -990,10 +990,6 @@ pub fn deactivate_model() -> anyhow::Result<()> {
     config::clear_selected_model()
 }
 
-pub fn delete_model(model_id: &str) -> anyhow::Result<()> {
-    delete_model_for_provider(None, model_id)
-}
-
 pub fn delete_model_for_provider(
     expected_provider_id: Option<&str>,
     model_id: &str,
@@ -1019,16 +1015,12 @@ pub fn delete_model_for_provider(
         .map(|entry| entry.provider_id.clone())
         .or_else(|| expected_provider_id.map(str::to_string));
 
-    let file_path = match &entry {
-        Some(entry) => {
-            let path = model_destination(entry);
-            if path.exists() {
-                path
-            } else {
-                return Err(ModelError::NotDownloaded(model_id.to_string()).into());
-            }
-        }
-        None => resolve_installed_model_path(model_id)?,
+    let file_path = match entry.as_ref().map(model_destination) {
+        Some(path) if path.exists() => path,
+        // The entry's URL may name another extension than the file on disk,
+        // e.g. after a registry model moved from ggml .bin to .gguf, and a
+        // Whisper file placed in the models directory by hand has no entry.
+        _ => find_installed_file_by_id(model_id)?,
     };
 
     fs::remove_file(&file_path)?;
@@ -1488,7 +1480,29 @@ mod tests {
             fs::write(&file_path, [1]).expect("write custom model");
             config::save_selected_model("whisper", "custom").expect("save selected model");
 
-            delete_model("custom").expect("delete model");
+            delete_model_for_provider(None, "custom").expect("delete model");
+
+            assert!(!file_path.exists());
+            assert!(config::get_selected_model_entry()
+                .expect("load selected model")
+                .is_none());
+        });
+    }
+
+    // A registry model can move from ggml .bin to .gguf. The file the user
+    // downloaded before keeps its extension, stays selectable, and must stay
+    // removable.
+    #[test]
+    fn delete_model_removes_registry_model_file_with_another_extension() {
+        with_isolated_data_dir(|_| {
+            let entry = registry_entry_with_url("tiny", "https://example.com/ggml-tiny.bin");
+            save_registry_cache(std::slice::from_ref(&entry)).expect("cache registry");
+            fs::create_dir_all(model_files_dir()).expect("create files dir");
+            let file_path = model_files_dir().join("tiny.gguf");
+            fs::write(&file_path, [1]).expect("write model");
+            config::save_selected_model("whisper", "tiny").expect("save selected model");
+
+            delete_model_for_provider(Some("whisper"), "tiny").expect("delete model");
 
             assert!(!file_path.exists());
             assert!(config::get_selected_model_entry()
@@ -1506,7 +1520,7 @@ mod tests {
             };
             save_state(&state).expect("save state");
 
-            let error = delete_model("custom").expect_err("delete should fail");
+            let error = delete_model_for_provider(None, "custom").expect_err("delete should fail");
 
             assert!(error.to_string().contains("not downloaded"));
         });
@@ -1523,7 +1537,7 @@ mod tests {
             fs::create_dir_all(model_files_dir()).expect("create files dir");
             fs::write(model_files_dir().join("custom.bin"), [1]).expect("write custom model");
 
-            delete_model("custom").expect("delete model");
+            delete_model_for_provider(None, "custom").expect("delete model");
             let state = load_state();
 
             assert!(state.custom_models.is_empty());

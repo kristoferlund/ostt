@@ -336,19 +336,20 @@ impl ModelsView {
         }
 
         let running = self.download.take().expect("running download");
-        let downloaded_custom = running
+        let downloaded_custom_id = running
             .state
             .lock()
             .ok()
             .filter(|state| state.is_custom)
-            .map(|state| (state.provider_id.clone(), state.model_id.clone()));
+            .map(|state| state.model_id.clone());
         self.state.set_mode(Mode::Browse);
         match running.task.await? {
             Ok(()) => {
                 tracing::info!("Local model download completed");
                 let local_state = load_state();
                 self.state.refresh(&local_state, &self.registry)?;
-                if let Some((_, model_id)) = downloaded_custom {
+                // Inspecting the file may have changed the custom model's provider.
+                if let Some(model_id) = downloaded_custom_id {
                     if let Some(custom) = local_state
                         .custom_models
                         .iter()
@@ -375,7 +376,7 @@ impl ModelsView {
 
     fn delete(&mut self, entry: &ModelEntry) -> anyhow::Result<()> {
         self.state.set_mode(Mode::Browse);
-        match delete_entry(entry) {
+        match delete_model_for_provider(Some(&entry.provider_id), &entry.id) {
             Ok(()) => {
                 tracing::info!("Deleted local model '{}'", entry.id);
                 if self.state.daemon.loaded_model_id() == Some(entry.id.as_str()) {
@@ -868,32 +869,6 @@ fn spawn_download(entry: RegistryEntry, is_custom: bool) -> RunningDownload {
 fn sync_download_progress(state: &mut State, running: &RunningDownload) {
     if let Ok(download) = running.state.lock() {
         state.set_mode(Mode::Downloading(download.clone()));
-    }
-}
-
-fn delete_entry(entry: &ModelEntry) -> anyhow::Result<()> {
-    match delete_model_for_provider(Some(&entry.provider_id), &entry.id) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if err
-                .downcast_ref::<crate::transcription::local_models::ModelError>()
-                .is_some_and(|model_err| {
-                    matches!(
-                        model_err,
-                        crate::transcription::local_models::ModelError::NotFound(_)
-                    )
-                }) =>
-        {
-            let path = model_destination(&entry.registry_entry());
-            std::fs::remove_file(&path)?;
-            if config::get_selected_model_entry()?.is_some_and(|selected| {
-                selected.provider_id == entry.provider_id && selected.model_id == entry.id
-            }) {
-                config::clear_selected_model()?;
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
     }
 }
 
