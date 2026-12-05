@@ -354,11 +354,9 @@ pub async fn fetch_registry() -> anyhow::Result<Vec<RegistryEntry>> {
 }
 
 fn save_registry_cache(entries: &[RegistryEntry]) -> anyhow::Result<()> {
-    fs::create_dir_all(models_dir())?;
+    crate::app_dirs::private_dir(&models_dir())?;
     let path = registry_cache_path();
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_vec_pretty(entries)?)?;
-    fs::rename(temp, path)?;
+    crate::app_dirs::write_private(&path, &serde_json::to_vec_pretty(entries)?)?;
     Ok(())
 }
 
@@ -372,11 +370,12 @@ async fn fetch_registry_from_url(url: &str) -> anyhow::Result<Vec<RegistryEntry>
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| anyhow::anyhow!("failed to build HTTP client: {error}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to fetch remote model registry: {error}"))?;
+    let response = client.get(url).send().await.map_err(|error| {
+        anyhow::anyhow!(
+            "failed to fetch remote model registry: {}",
+            error.without_url()
+        )
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -434,39 +433,76 @@ pub async fn download_model(
     download_model_with_events(url, dest_path, expected_sha256, on_event, handle).await
 }
 
+/// How long a download temp file must have gone unmodified before another
+/// download may remove it as left behind.
+const STALE_DOWNLOAD_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A private (0600) `.download-*.tmp` file that a download is written to
+/// before it is renamed into place. It is removed if dropped before then, and
+/// locked while it exists so that [`remove_stale_downloads`] in another ostt
+/// process leaves it alone.
 struct TempDownloadFile {
-    file: Option<fs::File>,
-    path: PathBuf,
-    armed: bool,
+    file: tempfile::NamedTempFile,
 }
 
 impl TempDownloadFile {
-    fn create(path: PathBuf) -> anyhow::Result<Self> {
-        let file = fs::File::create(&path)?;
-        Ok(Self {
-            file: Some(file),
-            path,
-            armed: true,
-        })
+    fn create_in(parent: &Path) -> anyhow::Result<Self> {
+        let file = tempfile::Builder::new()
+            .prefix(".download-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        file.as_file().try_lock()?;
+        Ok(Self { file })
     }
 
     fn file_mut(&mut self) -> &mut fs::File {
-        self.file.as_mut().expect("temp file open until commit")
+        self.file.as_file_mut()
     }
 
-    fn commit(mut self, dest_path: &Path) -> anyhow::Result<()> {
-        drop(self.file.take());
-        fs::rename(&self.path, dest_path)?;
-        self.armed = false;
+    fn commit(self, dest_path: &Path) -> anyhow::Result<()> {
+        self.file
+            .persist(dest_path)
+            .map_err(|err| anyhow::anyhow!("failed to finalize downloaded model: {}", err.error))?;
         Ok(())
     }
 }
 
-impl Drop for TempDownloadFile {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+/// Removes the temp files that downloads killed before they could clean up
+/// left in `dir`, as a model can be gigabytes: `.download-*.tmp`, and
+/// `<model>.tmp` from older versions. A live download's file is locked and
+/// keeps being written to, so it is left alone; the age check also covers the
+/// moment between creating a file and locking it.
+fn remove_stale_downloads(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "tmp") {
+            continue;
+        }
+        let stale = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_DOWNLOAD_AGE)
+        });
+        if !stale {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            match fs::remove_file(&path) {
+                Ok(()) => tracing::info!("Removed stale model download {}", path.display()),
+                Err(error) => tracing::warn!(
+                    "Failed to remove stale model download {}: {error}",
+                    path.display()
+                ),
+            }
         }
     }
 }
@@ -491,13 +527,20 @@ pub async fn download_model_with_events(
         anyhow::bail!("failed to download model: HTTP {status}");
     }
 
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = dest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "model destination {} has no parent directory",
+                dest_path.display()
+            )
+        })?;
+    crate::app_dirs::private_dir(parent)?;
+    remove_stale_downloads(parent);
 
     let total_bytes = response.content_length();
-    let temp_path = dest_path.with_extension("tmp");
-    let mut temp_file = TempDownloadFile::create(temp_path)?;
+    let mut temp_file = TempDownloadFile::create_in(parent)?;
     let mut downloaded_bytes = 0_u64;
     let started_at = Instant::now();
     let mut stream = response.bytes_stream();
@@ -687,12 +730,22 @@ async fn resolve_hugging_face_model_page_url_from_api(
         .filter(|segment| !segment.is_empty())
         .collect();
     let repo = format!("{}/{}", segments[0], segments[1]);
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| anyhow::anyhow!("failed to build HTTP client: {error}"))?;
+    let response = client
         .get(api_url)
         .header(reqwest::header::USER_AGENT, "ostt")
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!("failed to query Hugging Face model metadata: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "failed to query Hugging Face model metadata: {}",
+                error.without_url()
+            )
+        })?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1592,7 +1645,7 @@ mod tests {
             "tampered model must not be renamed into place"
         );
         assert!(
-            !dest.with_extension("tmp").exists(),
+            temp_files(dest.parent().unwrap()).is_empty(),
             "temp file must be removed"
         );
     }
@@ -1717,7 +1770,7 @@ mod tests {
         .expect("download model");
 
         assert_eq!(fs::read(&dest_path).expect("read final file"), body);
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let events = progress_events.lock().expect("progress lock");
         assert!(events
             .iter()
@@ -1869,7 +1922,7 @@ mod tests {
             .expect("replace model");
 
         assert_eq!(fs::read(&dest_path).expect("read replaced file"), b"second");
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let selected = config::get_selected_model_entry()
             .expect("load selected model")
             .expect("selected model");
@@ -2080,7 +2133,7 @@ mod tests {
                 .expect_err("download should be cancelled");
 
             assert!(error.to_string().contains("cancelled"));
-            assert!(!dest_path.with_extension("tmp").exists());
+            assert!(temp_files(dest_path.parent().unwrap()).is_empty());
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -2114,7 +2167,7 @@ mod tests {
 
         assert!(error.to_string().contains("cancelled"));
         assert!(!dest_path.exists());
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2142,7 +2195,7 @@ mod tests {
         .expect_err("callback error must abort download");
         assert!(err.to_string().contains("broken pipe"));
         assert!(!dest.exists());
-        assert!(!dest.with_extension("tmp").exists());
+        assert!(temp_files(dest.parent().unwrap()).is_empty());
 
         // 2. Empty checksum (`Some("")`) skips Verifying and commits final file.
         let url = serve_two_chunks(
@@ -2170,6 +2223,110 @@ mod tests {
         .unwrap();
         assert!(!saw_verifying.load(std::sync::atomic::Ordering::SeqCst));
         assert!(dest.exists());
-        assert!(!dest.with_extension("tmp").exists());
+        assert!(temp_files(dest.parent().unwrap()).is_empty());
+    }
+
+    /// The download temp files left in `dir`.
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn write_aged(path: &Path, age: std::time::Duration) -> fs::File {
+        let file = fs::File::create(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        file
+    }
+
+    /// A killed download leaves its temp file behind, and a model can be
+    /// gigabytes, so the next download removes it. It must not remove the
+    /// file of a download still running in another ostt process.
+    #[tokio::test]
+    async fn download_removes_temp_files_left_by_killed_downloads_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = STALE_DOWNLOAD_AGE * 2;
+        let killed = dir.path().join(".download-killed.tmp");
+        write_aged(&killed, old);
+        let legacy = dir.path().join("turbo.tmp");
+        write_aged(&legacy, old);
+        let stalled = dir.path().join(".download-stalled.tmp");
+        let stalled_file = write_aged(&stalled, old);
+        stalled_file.try_lock().unwrap();
+        // Just created by another download that has not locked it yet.
+        let starting = dir.path().join(".download-starting.tmp");
+        write_aged(&starting, std::time::Duration::ZERO);
+        let model = dir.path().join("small.bin");
+        write_aged(&model, old);
+
+        let url = serve_once("200 OK", "application/octet-stream", b"model".to_vec());
+        download_model(&url, &dir.path().join("tiny.bin"), None, None, None)
+            .await
+            .expect("download model");
+
+        let mut left = temp_files(dir.path());
+        left.sort();
+        assert_eq!(left, [stalled, starting]);
+        assert!(model.exists());
+        drop(stalled_file);
+    }
+
+    #[tokio::test]
+    async fn live_download_temp_file_is_locked_against_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_and_stall(true);
+        let handle = DownloadHandle::new();
+        let task = tokio::spawn({
+            let dest_path = dir.path().join("stalled.bin");
+            let handle = handle.clone();
+            async move { download_model(&url, &dest_path, None, None, Some(handle)).await }
+        });
+        let temp = loop {
+            if let Some(temp) = temp_files(dir.path()).pop() {
+                break temp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(SystemTime::now() - STALE_DOWNLOAD_AGE * 2)
+            .unwrap();
+
+        remove_stale_downloads(dir.path());
+
+        assert!(temp.exists(), "a live download's temp file must stay");
+        handle.cancel();
+        task.await
+            .unwrap()
+            .expect_err("download should be cancelled");
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    // A download can be a custom model from a private URL.
+    #[cfg(unix)]
+    #[test]
+    fn download_temp_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = TempDownloadFile::create_in(dir.path()).unwrap();
+        let mode = temp.file.as_file().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn download_without_a_parent_directory_fails() {
+        let url = serve_once("200 OK", "application/octet-stream", b"model".to_vec());
+        let error = download_model(&url, Path::new("tiny.bin"), None, None, None)
+            .await
+            .expect_err("a bare file name has no models directory");
+        assert!(error.to_string().contains("no parent directory"));
     }
 }

@@ -22,10 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `ostt --help` lists fewer, shorter examples and points to `ostt <command> --help` and https://ostt.ai. The examples for `transcribe`, `launch`, `daemon` and `completions` moved to the end of their own `--help`.
+- Network error messages no longer include the request URL, which can carry an API key or a signed token. Provider error bodies, which some error messages leave out, are written to the log.
 
 ### Fixed
 
 - Shell completions no longer suggest hidden internal subcommands, such as `daemon run` and its options, and complete file paths for `-o`/`--output`.
+- A model download that is killed no longer leaves its partial file in the models directory: the next download removes it. Downloads are written to a private (0600) temporary file.
 
 ## 0.0.37 - 2026-12-02
 

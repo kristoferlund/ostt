@@ -103,10 +103,9 @@ pub(super) async fn transcribe(
         request = request.bearer_auth(&config.api_key);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|err| anyhow::anyhow!("HTTP transcription request failed: {err}"))?;
+    let response = request.send().await.map_err(|err| {
+        anyhow::anyhow!("HTTP transcription request failed: {}", err.without_url())
+    })?;
 
     if !response.status().is_success() {
         let status = response.status();

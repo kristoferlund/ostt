@@ -100,10 +100,11 @@ pub(super) async fn send_request(
             )
         } else if e.to_string().contains("builder") {
             anyhow::anyhow!(
-                "Failed to build {provider_name} API request: {e}. This may be a configuration error."
+                "Failed to build {provider_name} API request: {}. This may be a configuration error.",
+                e.without_url()
             )
         } else {
-            anyhow::anyhow!("{provider_name} network error: {e}")
+            anyhow::anyhow!("{provider_name} network error: {}", e.without_url())
         }
     })
 }
@@ -122,6 +123,7 @@ pub(super) async fn ensure_success(
         .text()
         .await
         .unwrap_or_else(|_| "Unknown error".to_string());
+    tracing::error!("{provider_name} API error (status {status}): {error_body}");
 
     let message = match status.as_u16() {
         401 => format!(
