@@ -31,6 +31,8 @@ mod unix_tests {
         Flood,
         /// Never sends a final, and keeps the connection open.
         NoFinal,
+        /// Never answers `stream_begin`.
+        NoAnswer,
         ErrorAfterFirstChunk(String),
         /// Refuses `stream_begin` with this `error_kind`.
         Refuse(&'static str),
@@ -54,6 +56,9 @@ mod unix_tests {
     struct RecordedDaemonState {
         pcm_streams: Vec<Vec<u8>>,
         stream_begin_configs: Vec<Value>,
+        /// Audio frames received by `NoFinal`, and whether the audio ended.
+        audio_frames: usize,
+        audio_ended: bool,
     }
 
     type SharedDaemonState = Arc<Mutex<RecordedDaemonState>>;
@@ -319,6 +324,9 @@ command = "echo 'action failed' >&2; exit 1"
             .push(req["config"].clone());
         match mode {
             MockDaemonMode::OlderDaemonDisconnect => return,
+            MockDaemonMode::NoAnswer => {
+                std::future::pending::<()>().await;
+            }
             MockDaemonMode::Refuse(kind) => {
                 let refusal = serde_json::json!({"ok": false, "error_kind": kind, "error": format!("mock daemon: {kind}")});
                 write_json_frame(&mut stream, &refusal).await;
@@ -373,7 +381,16 @@ command = "echo 'action failed' >&2; exit 1"
                 flood_sent.store(true, Ordering::SeqCst);
             }
             MockDaemonMode::NoFinal => {
-                while let Some(Some(_)) = read_pcm_frame(&mut stream).await {}
+                while let Some(frame) = read_pcm_frame(&mut stream).await {
+                    let mut state = recorded.lock().unwrap();
+                    match frame {
+                        Some(_) => state.audio_frames += 1,
+                        None => {
+                            state.audio_ended = true;
+                            break;
+                        }
+                    }
+                }
                 // Keep the connection open, as a daemon still finishing would.
                 std::future::pending::<()>().await;
             }
@@ -382,7 +399,9 @@ command = "echo 'action failed' >&2; exit 1"
                 let error = serde_json::json!({"type": "error", "error": message});
                 write_json_frame(&mut stream, &error).await;
             }
-            MockDaemonMode::Refuse(_) | MockDaemonMode::OlderDaemonDisconnect => unreachable!(),
+            MockDaemonMode::Refuse(_)
+            | MockDaemonMode::OlderDaemonDisconnect
+            | MockDaemonMode::NoAnswer => unreachable!(),
         }
     }
 
@@ -427,6 +446,31 @@ command = "echo 'action failed' >&2; exit 1"
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Waits until the mock daemon's recorded state satisfies `done`.
+    async fn wait_for_daemon(daemon: &MockDaemon, done: impl Fn(&RecordedDaemonState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&daemon.recorded.lock().unwrap()) {
+            assert!(
+                Instant::now() < deadline,
+                "the mock daemon did not get there"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Asserts that ostt was ended by SIGINT and printed nothing.
+    fn assert_aborted(child: &mut Child, status: ExitStatus) {
+        assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+        let mut stdout = Vec::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut stdout)
+            .unwrap();
+        assert!(stdout.is_empty(), "{}", String::from_utf8_lossy(&stdout));
     }
 
     fn keys_of(value: &Value) -> BTreeSet<&str> {
@@ -722,22 +766,10 @@ command = "echo 'action failed' >&2; exit 1"
         let mut child = env.spawn(&STREAM_ARGS);
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(&sample_pcm_bytes(1600)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while daemon
-            .recorded
-            .lock()
-            .unwrap()
-            .stream_begin_configs
-            .is_empty()
-        {
-            assert!(Instant::now() < deadline, "the stream did not start");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        // Let ostt reach the stream's event loop after the handshake.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_daemon(&daemon, |state| state.audio_frames > 0).await;
 
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_for_daemon(&daemon, |state| state.audio_ended).await;
         assert!(
             child.try_wait().unwrap().is_none(),
             "the first signal only ends the audio"
@@ -745,15 +777,57 @@ command = "echo 'action failed' >&2; exit 1"
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
         let status = wait_exit(&mut child, Duration::from_secs(5)).await;
         drop(stdin);
-        assert_eq!(status.signal(), Some(libc::SIGINT));
-        let mut stdout = Vec::new();
+        assert_aborted(&mut child, status);
+    }
+
+    /// A signal while the stream opens ends ostt at once, rather than after
+    /// the daemon's handshake timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signal_while_the_stream_opens_ends_ostt() {
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::NoAnswer);
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&sample_pcm_bytes(1600)).unwrap();
+        wait_for_daemon(&daemon, |state| !state.stream_begin_configs.is_empty()).await;
+
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = wait_exit(&mut child, Duration::from_secs(2)).await;
+        drop(stdin);
+        assert_aborted(&mut child, status);
+    }
+
+    /// A signal before any audio has arrived, or after it ended while the
+    /// final is made, ends ostt: there is no empty `final` and no history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_signal_without_audio_arriving_ends_ostt_without_a_final() {
+        // Before any audio.
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::NoFinal);
+        let mut child = env.spawn(&STREAM_ARGS);
+        wait_for_daemon(&daemon, |state| !state.stream_begin_configs.is_empty()).await;
+        // Give ostt time to start reading stdin; nothing arrives there.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = wait_exit(&mut child, Duration::from_secs(2)).await;
+        assert_aborted(&mut child, status);
+        assert_eq!(daemon.recorded.lock().unwrap().audio_frames, 0);
+        assert!(!env.data.join("ostt/transcription_history.db").exists());
+
+        // After the end of audio, while the final is made.
+        let env = TestEnv::new();
+        let daemon = env.mock_daemon(MockDaemonMode::NoFinal);
+        let mut child = env.spawn(&STREAM_ARGS);
         child
-            .stdout
+            .stdin
             .take()
             .unwrap()
-            .read_to_end(&mut stdout)
+            .write_all(&sample_pcm_bytes(1600))
             .unwrap();
-        assert!(stdout.is_empty());
+        wait_for_daemon(&daemon, |state| state.audio_ended).await;
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = wait_exit(&mut child, Duration::from_secs(2)).await;
+        assert_aborted(&mut child, status);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -12,7 +12,8 @@ use serde::Serialize;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
 /// Default sample rate in Hz for raw PCM (`--input-format s16le`) input.
@@ -140,9 +141,24 @@ fn write_stream_final(result: &output::TranscriptionResult) -> anyhow::Result<()
 /// Smaller pipe writes (e.g. 20 ms = 640 bytes) are delivered immediately by `read()`.
 const STREAM_STDIN_CHUNK_BYTES: usize = 3200;
 
+/// How far the audio on stdin has got. A signal ends the audio only while it
+/// is arriving; before the first audio or after its end, it ends ostt.
+#[derive(Default)]
+struct StdinAudio {
+    started: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl StdinAudio {
+    fn is_arriving(&self) -> bool {
+        self.started.load(Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst)
+    }
+}
+
 fn read_s16le_stream<R: Read>(
     mut reader: R,
     tx: tokio::sync::mpsc::Sender<crate::transcription::api::local::PcmStreamItem>,
+    progress: &StdinAudio,
 ) {
     use crate::transcription::api::local::PcmStreamItem;
 
@@ -155,6 +171,7 @@ fn read_s16le_stream<R: Read>(
             Ok(0) => break,
             Ok(n) => n,
             Err(err) => {
+                progress.ended.store(true, Ordering::SeqCst);
                 let _ = tx.blocking_send(PcmStreamItem::Error(err));
                 return;
             }
@@ -169,11 +186,15 @@ fn read_s16le_stream<R: Read>(
         if !out.len().is_multiple_of(2) {
             pending_byte = out.pop();
         }
-        if !out.is_empty() && tx.blocking_send(PcmStreamItem::Bytes(out)).is_err() {
-            return;
+        if !out.is_empty() {
+            progress.started.store(true, Ordering::SeqCst);
+            if tx.blocking_send(PcmStreamItem::Bytes(out)).is_err() {
+                return;
+            }
         }
     }
 
+    progress.ended.store(true, Ordering::SeqCst);
     if total_bytes == 0 {
         let _ = tx.blocking_send(PcmStreamItem::Error(anyhow::anyhow!(
             "No audio data received from stdin."
@@ -194,40 +215,47 @@ fn read_s16le_stream<R: Read>(
 /// printing `partial` events on stdout. Returns the final text and how long
 /// the model took to finish it after the end of audio.
 ///
-/// The audio ends at EOF or with the first SIGINT, SIGTERM or SIGHUP; a
-/// second signal ends ostt.
+/// While audio arrives, the first SIGINT, SIGTERM or SIGHUP ends the audio as
+/// EOF does, and a second one ends ostt. A signal while the stream opens,
+/// before any audio, or while the final text is being made ends ostt at once.
 async fn stream_stdin(
     config: &transcription::TranscriptionConfig,
 ) -> anyhow::Result<(String, u64)> {
     tracing::info!("Streaming raw s16le PCM audio from stdin ({DEFAULT_PCM_SAMPLE_RATE} Hz, mono)");
-    #[cfg(unix)]
-    let ending = crate::process::group::EndSignals::register()?;
-    let session = crate::transcription::api::local::open_stream(config)
-        .await
-        .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
-
     let (pcm_tx, pcm_rx) = tokio::sync::mpsc::channel(32);
+    let progress = Arc::new(StdinAudio::default());
     #[cfg(unix)]
-    let signals = tokio::spawn(end_audio_on_signal(ending, pcm_tx.clone()));
-    // A detached OS thread rather than `spawn_blocking`: `#[tokio::main]`
-    // waits for blocking tasks on shutdown, and stdin may never close.
-    std::thread::Builder::new()
-        .name("ostt-stdin-pcm".to_string())
-        .spawn(move || read_s16le_stream(std::io::stdin().lock(), pcm_tx))
-        .map_err(|err| anyhow::anyhow!("Failed to spawn stdin audio reader thread: {err}"))?;
+    let signals = tokio::spawn(end_audio_on_signal(
+        crate::process::group::EndSignals::register()?,
+        pcm_tx.clone(),
+        Arc::clone(&progress),
+    ));
 
-    let mut stdout = tokio::io::stdout();
-    let streamed = session
-        .run(pcm_rx, async |partial: &PartialTranscript| {
-            let line = StreamOutputEvent::Partial {
-                committed: &partial.committed,
-                tentative: &partial.tentative,
-            }
-            .line()?;
-            stdout.write_all(&line).await.map_err(stdout_error)?;
-            stdout.flush().await.map_err(stdout_error)
-        })
-        .await;
+    let streamed = async {
+        let session = crate::transcription::api::local::open_stream(config)
+            .await
+            .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
+        // A detached OS thread rather than `spawn_blocking`: `#[tokio::main]`
+        // waits for blocking tasks on shutdown, and stdin may never close.
+        std::thread::Builder::new()
+            .name("ostt-stdin-pcm".to_string())
+            .spawn(move || read_s16le_stream(std::io::stdin().lock(), pcm_tx, &progress))
+            .map_err(|err| anyhow::anyhow!("Failed to spawn stdin audio reader thread: {err}"))?;
+
+        let mut stdout = tokio::io::stdout();
+        session
+            .run(pcm_rx, async |partial: &PartialTranscript| {
+                let line = StreamOutputEvent::Partial {
+                    committed: &partial.committed,
+                    tentative: &partial.tentative,
+                }
+                .line()?;
+                stdout.write_all(&line).await.map_err(stdout_error)?;
+                stdout.flush().await.map_err(stdout_error)
+            })
+            .await
+    }
+    .await;
     // From here on, a signal ends ostt as usual.
     #[cfg(unix)]
     signals.abort();
@@ -235,20 +263,26 @@ async fn stream_stdin(
     Ok((streamed.text, output::elapsed_ms(streamed.audio_ended)))
 }
 
-/// Ends the audio on the first end signal, and ostt on the second.
+/// Ends the audio on the first end signal while it arrives, and ostt on any
+/// other signal.
 #[cfg(unix)]
 async fn end_audio_on_signal(
     ending: crate::process::group::EndSignals,
     pcm: tokio::sync::mpsc::Sender<crate::transcription::api::local::PcmStreamItem>,
+    progress: Arc<StdinAudio>,
 ) {
-    let signal = ending.recv().await;
-    tracing::info!("Signal {signal}: ending the audio stream");
-    tokio::select! {
-        _ = pcm.send(crate::transcription::api::local::PcmStreamItem::Eof) => {}
-        signal = ending.recv() => crate::process::group::terminate_by_signal(signal, || {}),
+    let mut signal = ending.recv().await;
+    if progress.is_arriving() {
+        tracing::info!("Signal {signal}: ending the audio stream");
+        tokio::select! {
+            _ = pcm.send(crate::transcription::api::local::PcmStreamItem::Eof) => {}
+            again = ending.recv() => crate::process::group::terminate_by_signal(again, || {}),
+        }
+        signal = ending.recv().await;
+        tracing::warn!("Signal {signal} again: aborting the stream");
+    } else {
+        tracing::warn!("Signal {signal} with no audio arriving: aborting the stream");
     }
-    let signal = ending.recv().await;
-    tracing::warn!("Signal {signal} again: aborting the stream");
     crate::process::group::terminate_by_signal(signal, || {})
 }
 
@@ -1259,7 +1293,9 @@ mod tests {
 
         // 3-byte chunks over 6 bytes -> reassembles into even-length frames + Eof.
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        read_s16le_stream(ChunkedReader::new(&[1, 2, 3, 4, 5, 6], 3), tx);
+        let progress = StdinAudio::default();
+        read_s16le_stream(ChunkedReader::new(&[1, 2, 3, 4, 5, 6], 3), tx, &progress);
+        assert!(progress.started.load(Ordering::SeqCst) && progress.ended.load(Ordering::SeqCst));
         let mut collected = Vec::new();
         let mut saw_eof = false;
         while let Ok(item) = rx.try_recv() {
@@ -1277,7 +1313,9 @@ mod tests {
 
         // Empty stream emits an Error.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        read_s16le_stream(&[][..], tx);
+        let progress = StdinAudio::default();
+        read_s16le_stream(&[][..], tx, &progress);
+        assert!(!progress.started.load(Ordering::SeqCst) && progress.ended.load(Ordering::SeqCst));
         match rx.try_recv().unwrap() {
             PcmStreamItem::Error(err) => assert!(err.to_string().contains("No audio data")),
             _ => panic!("expected empty stream error"),
@@ -1285,7 +1323,11 @@ mod tests {
 
         // A dangling odd byte at EOF is dropped; the audio before it still ends normally.
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        read_s16le_stream(ChunkedReader::new(&[1, 2, 3], 2), tx);
+        read_s16le_stream(
+            ChunkedReader::new(&[1, 2, 3], 2),
+            tx,
+            &StdinAudio::default(),
+        );
         let mut collected = Vec::new();
         let mut saw_eof = false;
         while let Ok(item) = rx.try_recv() {
