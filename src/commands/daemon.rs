@@ -1,6 +1,6 @@
 //! Handlers for `ostt daemon <subcommand>`.
 //!
-//! The daemon keeps a local Whisper model loaded in memory between transcriptions,
+//! The daemon keeps a local model loaded in memory between transcriptions,
 //! eliminating the model-load cost on every call. It always serves the currently
 //! active local model (as configured by `ostt model`).
 //!

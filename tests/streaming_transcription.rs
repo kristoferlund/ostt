@@ -1095,4 +1095,66 @@ command = "echo 'action failed' >&2; exit 1"
         assert!(!partials.is_empty());
         assert!(!last["text"].as_str().unwrap().is_empty(), "{last}");
     }
+
+    /// The real-model test environment, `OSTT_TEST_STREAMING_PCM`, and that
+    /// speech after 85 s of silence: it starts past the 81.92 s Moonshine
+    /// Streaming takes per decode. (Moonshine's decoder repeats or skips
+    /// sentences of the same speech repeated back to back, so the speech is
+    /// used once.)
+    fn long_audio_env() -> (TestEnv, Vec<u8>, Vec<u8>) {
+        let model = std::env::var("OSTT_TEST_STREAMING_MODEL").expect("OSTT_TEST_STREAMING_MODEL");
+        let pcm = std::fs::read(
+            std::env::var("OSTT_TEST_STREAMING_PCM").expect("OSTT_TEST_STREAMING_PCM"),
+        )
+        .unwrap();
+        let env = TestEnv::new();
+        std::fs::copy(model, env.data.join("ostt/models/stream-mock.gguf")).unwrap();
+        let long = [vec![0u8; 2 * 16_000 * 85], pcm.clone()].concat();
+        (env, pcm, long)
+    }
+
+    fn word_count(text: &Value) -> usize {
+        text.as_str().unwrap().split_whitespace().count()
+    }
+
+    /// Before the fix, transcribe.cpp aborted the process on this; with only
+    /// its 0.4.1 cap, a stream dropped the speech.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a streaming model; set OSTT_TEST_STREAMING_MODEL and OSTT_TEST_STREAMING_PCM"]
+    async fn a_stream_longer_than_the_model_limit_is_transcribed_in_full_with_a_real_model() {
+        let (env, pcm, long) = long_audio_env();
+        let out = env.run(&STREAM_ARGS, &pcm).await;
+        assert_success(&out);
+        let once = word_count(&split_events(&parse_jsonl(&out.stdout)).1["text"]);
+
+        let out = env.run(&STREAM_ARGS, &long).await;
+        assert_success(&out);
+        let lines = parse_jsonl(&out.stdout);
+        let last = split_events(&lines).1;
+        assert!(word_count(&last["text"]) + 2 >= once, "{last}");
+    }
+
+    /// The batch counterpart: before the fix, transcribe.cpp aborted the
+    /// process; with only its 0.4.1 cap, it failed with "input too long".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a streaming model; set OSTT_TEST_STREAMING_MODEL and OSTT_TEST_STREAMING_PCM"]
+    async fn a_recording_longer_than_the_model_limit_is_transcribed_in_full_with_a_real_model() {
+        let (env, pcm, long) = long_audio_env();
+        let args = [
+            "transcribe",
+            "-",
+            "--input-format",
+            "s16le",
+            "--format",
+            "json",
+        ];
+        let out = env.run(&args, &pcm).await;
+        assert_success(&out);
+        let once = word_count(&serde_json::from_slice::<Value>(&out.stdout).unwrap()["text"]);
+
+        let out = env.run(&args, &long).await;
+        assert_success(&out);
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(word_count(&result["text"]) + 2 >= once, "{result}");
+    }
 }

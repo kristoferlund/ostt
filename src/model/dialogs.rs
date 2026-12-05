@@ -11,12 +11,13 @@ use super::{format_bytes, Msg};
 use crate::transcription::local_models::full_model_id;
 use crate::ui::components::modal::{self, form_dialog, message_dialog};
 
-pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
+/// The open dialog, to be declared in an area `area_width` cells wide.
+pub(super) fn dialog(state: &State, area_width: u16) -> Option<Dialog<State, Msg>> {
     let dialog = match &state.mode {
         Mode::Browse | Mode::Info { .. } => return None,
         Mode::CustomUrl => form_dialog(
             "Download Custom Local Model 1/3",
-            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper (.gguf, ggml-*.bin) and Parakeet (.gguf).",
+            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, and Voxtral (.gguf, ggml-*.bin).",
             vec![(
                 "",
                 Input::new()
@@ -24,6 +25,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
                     .value(|s: &State| &s.url_input, Msg::Url)
                     .on_submit(|| Msg::Accept),
             )],
+            area_width,
             "Next",
             || Msg::Accept,
         ),
@@ -44,6 +46,7 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
                         .on_submit(|| Msg::Accept),
                 ),
             ],
+            area_width,
             "Download",
             || Msg::Accept,
         ),
@@ -70,6 +73,15 @@ pub(super) fn dialog(state: &State) -> Option<Dialog<State, Msg>> {
             "Delete",
             || Msg::Accept,
         ),
+        Mode::ConfirmStartDaemon { entry } => message_dialog(
+            "Start Daemon",
+            format!(
+                "Activated \"{}\".\n\nStreaming works best with the daemon running so the model stays loaded for instant startup.\n\nStart daemon now?",
+                entry.name
+            ),
+            "Start daemon",
+            || Msg::Accept,
+        ),
         Mode::Error { message } => message_dialog("Error", message.clone(), "Close", || Msg::Accept),
     };
     Some(
@@ -92,11 +104,12 @@ fn progress(download: &DownloadState) -> Dialog<State, Msg> {
     } else {
         "ETA: unknown".to_string()
     };
-    let model = format!(
-        "Model: {}\nStatus: {}",
-        full_model_id(&download.provider_id, &download.model_id),
-        download.status
-    );
+    let model_label = if download.is_custom {
+        download.model_id.clone()
+    } else {
+        full_model_id(&download.provider_id, &download.model_id)
+    };
+    let model = format!("Model: {model_label}\nStatus: {}", download.status);
     let total = if download.total_bytes == 0 {
         "unknown".to_string()
     } else {

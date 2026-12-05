@@ -45,6 +45,16 @@ pub struct RegistryEntry {
     pub category: Option<String>,
     #[serde(default)]
     pub group_id: Option<String>,
+    /// Whether the model supports `ostt transcribe - --stream`. Always
+    /// written to the cache and the state, so that an entry without it is
+    /// known to come from ostt 0.0.37 or older, which did not record it.
+    #[serde(default)]
+    pub streaming: bool,
+}
+
+/// Whether a stored registry entry records `streaming`.
+fn records_streaming(entry: &serde_json::Value) -> bool {
+    entry.get("streaming").is_some()
 }
 
 fn default_local_provider_id() -> String {
@@ -171,6 +181,10 @@ impl DownloadHandle {
 
     pub fn cancel(&self) {
         self.cancelled.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
     }
 
     /// Resolves once [`cancel`](Self::cancel) has been called.
@@ -348,11 +362,9 @@ pub async fn fetch_registry() -> anyhow::Result<Vec<RegistryEntry>> {
 }
 
 fn save_registry_cache(entries: &[RegistryEntry]) -> anyhow::Result<()> {
-    fs::create_dir_all(models_dir())?;
+    crate::app_dirs::private_dir(&models_dir())?;
     let path = registry_cache_path();
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, serde_json::to_vec_pretty(entries)?)?;
-    fs::rename(temp, path)?;
+    crate::app_dirs::write_private(&path, &serde_json::to_vec_pretty(entries)?)?;
     Ok(())
 }
 
@@ -366,11 +378,12 @@ async fn fetch_registry_from_url(url: &str) -> anyhow::Result<Vec<RegistryEntry>
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| anyhow::anyhow!("failed to build HTTP client: {error}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to fetch remote model registry: {error}"))?;
+    let response = client.get(url).send().await.map_err(|error| {
+        anyhow::anyhow!(
+            "failed to fetch remote model registry: {}",
+            error.without_url()
+        )
+    })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -428,39 +441,76 @@ pub async fn download_model(
     download_model_with_events(url, dest_path, expected_sha256, on_event, handle).await
 }
 
+/// How long a download temp file must have gone unmodified before another
+/// download may remove it as left behind.
+const STALE_DOWNLOAD_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A private (0600) `.download-*.tmp` file that a download is written to
+/// before it is renamed into place. It is removed if dropped before then, and
+/// locked while it exists so that [`remove_stale_downloads`] in another ostt
+/// process leaves it alone.
 struct TempDownloadFile {
-    file: Option<fs::File>,
-    path: PathBuf,
-    armed: bool,
+    file: tempfile::NamedTempFile,
 }
 
 impl TempDownloadFile {
-    fn create(path: PathBuf) -> anyhow::Result<Self> {
-        let file = fs::File::create(&path)?;
-        Ok(Self {
-            file: Some(file),
-            path,
-            armed: true,
-        })
+    fn create_in(parent: &Path) -> anyhow::Result<Self> {
+        let file = tempfile::Builder::new()
+            .prefix(".download-")
+            .suffix(".tmp")
+            .tempfile_in(parent)?;
+        file.as_file().try_lock()?;
+        Ok(Self { file })
     }
 
     fn file_mut(&mut self) -> &mut fs::File {
-        self.file.as_mut().expect("temp file open until commit")
+        self.file.as_file_mut()
     }
 
-    fn commit(mut self, dest_path: &Path) -> anyhow::Result<()> {
-        drop(self.file.take());
-        fs::rename(&self.path, dest_path)?;
-        self.armed = false;
+    fn commit(self, dest_path: &Path) -> anyhow::Result<()> {
+        self.file
+            .persist(dest_path)
+            .map_err(|err| anyhow::anyhow!("failed to finalize downloaded model: {}", err.error))?;
         Ok(())
     }
 }
 
-impl Drop for TempDownloadFile {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
+/// Removes the temp files that downloads killed before they could clean up
+/// left in `dir`, as a model can be gigabytes: `.download-*.tmp`, and
+/// `<model>.tmp` from older versions. A live download's file is locked and
+/// keeps being written to, so it is left alone; the age check also covers the
+/// moment between creating a file and locking it.
+fn remove_stale_downloads(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "tmp") {
+            continue;
+        }
+        let stale = entry.metadata().is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= STALE_DOWNLOAD_AGE)
+        });
+        if !stale {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_ok() {
+            match fs::remove_file(&path) {
+                Ok(()) => tracing::info!("Removed stale model download {}", path.display()),
+                Err(error) => tracing::warn!(
+                    "Failed to remove stale model download {}: {error}",
+                    path.display()
+                ),
+            }
         }
     }
 }
@@ -485,13 +535,20 @@ pub async fn download_model_with_events(
         anyhow::bail!("failed to download model: HTTP {status}");
     }
 
-    if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = dest_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "model destination {} has no parent directory",
+                dest_path.display()
+            )
+        })?;
+    crate::app_dirs::private_dir(parent)?;
+    remove_stale_downloads(parent);
 
     let total_bytes = response.content_length();
-    let temp_path = dest_path.with_extension("tmp");
-    let mut temp_file = TempDownloadFile::create(temp_path)?;
+    let mut temp_file = TempDownloadFile::create_in(parent)?;
     let mut downloaded_bytes = 0_u64;
     let started_at = Instant::now();
     let mut stream = response.bytes_stream();
@@ -609,15 +666,67 @@ fn is_direct_model_file_url(url: &Url) -> bool {
 }
 
 pub fn load_state() -> LocalModelState {
-    let path = state_path();
-    if !path.exists() {
+    load_state_with(inspect_streaming)
+}
+
+/// Whether the installed `entry` at `path` supports streaming, found by
+/// loading it on the CPU. A Whisper model never does, as transcribe.cpp has no
+/// Whisper streaming, so it is not loaded: a large one takes seconds.
+fn inspect_streaming(entry: &RegistryEntry, path: &Path) -> anyhow::Result<bool> {
+    if entry.provider_id == "whisper" {
+        return Ok(false);
+    }
+    Ok(crate::transcription::engine::inspect_model_file(path)?.streaming)
+}
+
+/// Loads the state. Custom models registered by ostt 0.0.37 or older do not
+/// record `streaming`, so each one's installed file is inspected with
+/// `inspect_streaming`, once: the result is saved, and a model that is not
+/// installed or cannot be inspected is saved as not streaming.
+fn load_state_with(
+    inspect_streaming: impl Fn(&RegistryEntry, &Path) -> anyhow::Result<bool>,
+) -> LocalModelState {
+    let Some(document) = fs::read(state_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
         return LocalModelState::default();
+    };
+    let unrecorded: Vec<String> = document["custom_models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| !records_streaming(entry))
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    let Ok(mut state) = serde_json::from_value::<LocalModelState>(document) else {
+        return LocalModelState::default();
+    };
+    if unrecorded.is_empty() {
+        return state;
     }
 
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|content| serde_json::from_str(&content).ok())
-        .unwrap_or_default()
+    for entry in state
+        .custom_models
+        .iter_mut()
+        .filter(|entry| unrecorded.contains(&entry.id))
+    {
+        let path = model_destination(entry);
+        if !path.exists() {
+            continue;
+        }
+        match inspect_streaming(entry, &path) {
+            Ok(streaming) => entry.streaming = streaming,
+            Err(error) => tracing::warn!(
+                "Failed to inspect custom model '{}' for streaming support: {error}",
+                entry.id
+            ),
+        }
+    }
+    if let Err(error) = save_state(&state) {
+        tracing::warn!("Failed to save the streaming support of custom models: {error}");
+    }
+    state
 }
 
 async fn resolve_direct_model_file_url(url: Url) -> anyhow::Result<RegistryEntry> {
@@ -640,6 +749,7 @@ async fn resolve_direct_model_file_url(url: Url) -> anyhow::Result<RegistryEntry
         sha256: None,
         category: Some("custom".to_string()),
         group_id: Some("Custom".to_string()),
+        streaming: false,
     };
     validate_custom_model_id(&entry)?;
     Ok(entry)
@@ -680,12 +790,22 @@ async fn resolve_hugging_face_model_page_url_from_api(
         .filter(|segment| !segment.is_empty())
         .collect();
     let repo = format!("{}/{}", segments[0], segments[1]);
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| anyhow::anyhow!("failed to build HTTP client: {error}"))?;
+    let response = client
         .get(api_url)
         .header(reqwest::header::USER_AGENT, "ostt")
         .send()
         .await
-        .map_err(|error| anyhow::anyhow!("failed to query Hugging Face model metadata: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "failed to query Hugging Face model metadata: {}",
+                error.without_url()
+            )
+        })?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -704,7 +824,11 @@ async fn resolve_hugging_face_model_page_url_from_api(
         .iter()
         .filter(|file| is_compatible_model_filename(&file.rfilename))
         .min_by_key(|file| compatible_model_rank(&file.rfilename))
-        .ok_or_else(|| anyhow::anyhow!("Hugging Face model page does not expose a whisper.cpp-compatible .gguf or ggml .bin file"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Hugging Face model page does not expose a supported .gguf or ggml .bin model file"
+            )
+        })?;
     let id = safe_id_from_filename(&format!("{}-{}", repo.replace('/', "-"), file.rfilename))?;
     let languages = info
         .tags
@@ -732,6 +856,7 @@ async fn resolve_hugging_face_model_page_url_from_api(
         sha256: None,
         category: Some("custom".to_string()),
         group_id: Some("Custom".to_string()),
+        streaming: false,
     };
     validate_custom_model_id(&entry)?;
     Ok(entry)
@@ -748,7 +873,7 @@ fn validate_custom_model_id(entry: &RegistryEntry) -> anyhow::Result<()> {
 fn validate_model_provider(entry: &RegistryEntry) -> anyhow::Result<()> {
     if !crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
         anyhow::bail!(
-            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet.",
+            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet, moonshine, voxtral.",
             entry.id,
             entry.provider_id
         );
@@ -925,17 +1050,52 @@ pub fn deactivate_model() -> anyhow::Result<()> {
     config::clear_selected_model()
 }
 
-pub fn delete_model(model_id: &str) -> anyhow::Result<()> {
-    let provider_id = find_model_entry(model_id)
-        .ok()
-        .map(|entry| entry.provider_id);
-    let file_path = resolve_installed_model_path(model_id)?;
+pub fn delete_model_for_provider(
+    expected_provider_id: Option<&str>,
+    model_id: &str,
+) -> anyhow::Result<()> {
+    let entry = match expected_provider_id {
+        Some(expected) => match find_model_entry_for_provider(expected, model_id) {
+            Ok(entry) => Some(entry),
+            Err(_) => {
+                if let Ok(other) = find_model_entry(model_id) {
+                    anyhow::bail!(
+                        "Local model '{model_id}' belongs to provider '{}', not '{expected}'. Use '{}/{model_id}'.",
+                        other.provider_id,
+                        other.provider_id
+                    );
+                }
+                None
+            }
+        },
+        None => find_model_entry(model_id).ok(),
+    };
+    let provider_id = entry
+        .as_ref()
+        .map(|entry| entry.provider_id.clone())
+        .or_else(|| expected_provider_id.map(str::to_string));
+
+    let file_path = match entry.as_ref().map(model_destination) {
+        Some(path) if path.exists() => path,
+        // The entry's URL may name another extension than the file on disk,
+        // e.g. after a registry model moved from ggml .bin to .gguf, and a
+        // Whisper file placed in the models directory by hand has no entry.
+        _ => find_installed_file_by_id(model_id)?,
+    };
 
     fs::remove_file(&file_path)?;
 
     let mut state = load_state();
     let custom_count = state.custom_models.len();
-    state.custom_models.retain(|entry| entry.id != model_id);
+    state.custom_models.retain(|custom| {
+        if custom.id != model_id {
+            return true;
+        }
+        match provider_id.as_deref() {
+            Some(target) => custom.provider_id != target,
+            None => false,
+        }
+    });
     if state.custom_models.len() != custom_count {
         save_state(&state)?;
     }
@@ -969,6 +1129,71 @@ fn find_model_entry(model_id: &str) -> Result<RegistryEntry, ModelError> {
     let state = load_state();
     let registry_entries = load_registry_entries().unwrap_or_default();
     find_model_entry_in(model_id, &registry_entries, &state)
+}
+
+/// Returns whether the local `provider_id/model_id` supports streaming,
+/// according to its custom model entry or the cached registry, without
+/// network I/O. A registry cached by ostt 0.0.37 or older does not record
+/// that, so the installed model is inspected instead, once: the result is
+/// saved in the cache, and a model that cannot be inspected is saved as not
+/// streaming.
+pub fn is_model_streaming(provider_id: &str, model_id: &str) -> bool {
+    is_model_streaming_with(provider_id, model_id, inspect_streaming)
+}
+
+fn is_model_streaming_with(
+    provider_id: &str,
+    model_id: &str,
+    inspect_streaming: impl Fn(&RegistryEntry, &Path) -> anyhow::Result<bool>,
+) -> bool {
+    let is_model = |entry: &RegistryEntry| entry.provider_id == provider_id && entry.id == model_id;
+    if let Some(custom) = load_state()
+        .custom_models
+        .iter()
+        .find(|entry| is_model(entry))
+    {
+        return custom.streaming;
+    }
+    let Ok(bytes) = fs::read(registry_cache_path()) else {
+        return false;
+    };
+    let (Ok(entries), Ok(mut stored)) = (
+        serde_json::from_slice::<Vec<RegistryEntry>>(&bytes),
+        serde_json::from_slice::<Vec<serde_json::Value>>(&bytes),
+    ) else {
+        return false;
+    };
+    let Some(index) = entries.iter().position(is_model) else {
+        return false;
+    };
+    let entry = &entries[index];
+    if records_streaming(&stored[index]) {
+        return entry.streaming;
+    }
+    let path = Some(model_destination(entry))
+        .filter(|path| path.exists())
+        .or_else(|| find_installed_file_by_id(model_id).ok());
+    let Some(path) = path else {
+        return false;
+    };
+    let streaming = inspect_streaming(entry, &path).unwrap_or_else(|error| {
+        tracing::warn!("Failed to inspect local model '{model_id}' for streaming support: {error}");
+        false
+    });
+    // Only this entry: the others are still unknown, not non-streaming.
+    stored[index]["streaming"] = serde_json::Value::Bool(streaming);
+    let saved = serde_json::to_vec_pretty(&stored)
+        .map_err(anyhow::Error::from)
+        .and_then(|content| {
+            Ok(crate::app_dirs::write_private(
+                &registry_cache_path(),
+                &content,
+            )?)
+        });
+    if let Err(error) = saved {
+        tracing::warn!("Failed to save the streaming support of '{model_id}': {error}");
+    }
+    streaming
 }
 
 fn find_model_entry_for_provider(
@@ -1051,6 +1276,7 @@ mod tests {
             sha256: None,
             category: None,
             group_id: None,
+            streaming: false,
         }
     }
 
@@ -1371,7 +1597,29 @@ mod tests {
             fs::write(&file_path, [1]).expect("write custom model");
             config::save_selected_model("whisper", "custom").expect("save selected model");
 
-            delete_model("custom").expect("delete model");
+            delete_model_for_provider(None, "custom").expect("delete model");
+
+            assert!(!file_path.exists());
+            assert!(config::get_selected_model_entry()
+                .expect("load selected model")
+                .is_none());
+        });
+    }
+
+    // A registry model can move from ggml .bin to .gguf. The file the user
+    // downloaded before keeps its extension, stays selectable, and must stay
+    // removable.
+    #[test]
+    fn delete_model_removes_registry_model_file_with_another_extension() {
+        with_isolated_data_dir(|_| {
+            let entry = registry_entry_with_url("tiny", "https://example.com/ggml-tiny.bin");
+            save_registry_cache(std::slice::from_ref(&entry)).expect("cache registry");
+            fs::create_dir_all(model_files_dir()).expect("create files dir");
+            let file_path = model_files_dir().join("tiny.gguf");
+            fs::write(&file_path, [1]).expect("write model");
+            config::save_selected_model("whisper", "tiny").expect("save selected model");
+
+            delete_model_for_provider(Some("whisper"), "tiny").expect("delete model");
 
             assert!(!file_path.exists());
             assert!(config::get_selected_model_entry()
@@ -1389,7 +1637,7 @@ mod tests {
             };
             save_state(&state).expect("save state");
 
-            let error = delete_model("custom").expect_err("delete should fail");
+            let error = delete_model_for_provider(None, "custom").expect_err("delete should fail");
 
             assert!(error.to_string().contains("not downloaded"));
         });
@@ -1406,7 +1654,7 @@ mod tests {
             fs::create_dir_all(model_files_dir()).expect("create files dir");
             fs::write(model_files_dir().join("custom.bin"), [1]).expect("write custom model");
 
-            delete_model("custom").expect("delete model");
+            delete_model_for_provider(None, "custom").expect("delete model");
             let state = load_state();
 
             assert!(state.custom_models.is_empty());
@@ -1528,7 +1776,7 @@ mod tests {
             "tampered model must not be renamed into place"
         );
         assert!(
-            !dest.with_extension("tmp").exists(),
+            temp_files(dest.parent().unwrap()).is_empty(),
             "temp file must be removed"
         );
     }
@@ -1653,7 +1901,7 @@ mod tests {
         .expect("download model");
 
         assert_eq!(fs::read(&dest_path).expect("read final file"), body);
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let events = progress_events.lock().expect("progress lock");
         assert!(events
             .iter()
@@ -1805,7 +2053,7 @@ mod tests {
             .expect("replace model");
 
         assert_eq!(fs::read(&dest_path).expect("read replaced file"), b"second");
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let selected = config::get_selected_model_entry()
             .expect("load selected model")
             .expect("selected model");
@@ -2016,7 +2264,7 @@ mod tests {
                 .expect_err("download should be cancelled");
 
             assert!(error.to_string().contains("cancelled"));
-            assert!(!dest_path.with_extension("tmp").exists());
+            assert!(temp_files(dest_path.parent().unwrap()).is_empty());
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -2050,7 +2298,7 @@ mod tests {
 
         assert!(error.to_string().contains("cancelled"));
         assert!(!dest_path.exists());
-        assert!(!dest_path.with_extension("tmp").exists());
+        assert!(temp_files(dest_path.parent().unwrap()).is_empty());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2078,7 +2326,7 @@ mod tests {
         .expect_err("callback error must abort download");
         assert!(err.to_string().contains("broken pipe"));
         assert!(!dest.exists());
-        assert!(!dest.with_extension("tmp").exists());
+        assert!(temp_files(dest.parent().unwrap()).is_empty());
 
         // 2. Empty checksum (`Some("")`) skips Verifying and commits final file.
         let url = serve_two_chunks(
@@ -2106,6 +2354,225 @@ mod tests {
         .unwrap();
         assert!(!saw_verifying.load(std::sync::atomic::Ordering::SeqCst));
         assert!(dest.exists());
-        assert!(!dest.with_extension("tmp").exists());
+        assert!(temp_files(dest.parent().unwrap()).is_empty());
+    }
+
+    /// The download temp files left in `dir`.
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn write_aged(path: &Path, age: std::time::Duration) -> fs::File {
+        let file = fs::File::create(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        file
+    }
+
+    /// A killed download leaves its temp file behind, and a model can be
+    /// gigabytes, so the next download removes it. It must not remove the
+    /// file of a download still running in another ostt process.
+    #[tokio::test]
+    async fn download_removes_temp_files_left_by_killed_downloads_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = STALE_DOWNLOAD_AGE * 2;
+        let killed = dir.path().join(".download-killed.tmp");
+        write_aged(&killed, old);
+        let legacy = dir.path().join("turbo.tmp");
+        write_aged(&legacy, old);
+        let stalled = dir.path().join(".download-stalled.tmp");
+        let stalled_file = write_aged(&stalled, old);
+        stalled_file.try_lock().unwrap();
+        // Just created by another download that has not locked it yet.
+        let starting = dir.path().join(".download-starting.tmp");
+        write_aged(&starting, std::time::Duration::ZERO);
+        let model = dir.path().join("small.bin");
+        write_aged(&model, old);
+
+        let url = serve_once("200 OK", "application/octet-stream", b"model".to_vec());
+        download_model(&url, &dir.path().join("tiny.bin"), None, None, None)
+            .await
+            .expect("download model");
+
+        let mut left = temp_files(dir.path());
+        left.sort();
+        assert_eq!(left, [stalled, starting]);
+        assert!(model.exists());
+        drop(stalled_file);
+    }
+
+    #[tokio::test]
+    async fn live_download_temp_file_is_locked_against_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = serve_and_stall(true);
+        let handle = DownloadHandle::new();
+        let task = tokio::spawn({
+            let dest_path = dir.path().join("stalled.bin");
+            let handle = handle.clone();
+            async move { download_model(&url, &dest_path, None, None, Some(handle)).await }
+        });
+        let temp = loop {
+            if let Some(temp) = temp_files(dir.path()).pop() {
+                break temp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        fs::File::options()
+            .write(true)
+            .open(&temp)
+            .unwrap()
+            .set_modified(SystemTime::now() - STALE_DOWNLOAD_AGE * 2)
+            .unwrap();
+
+        remove_stale_downloads(dir.path());
+
+        assert!(temp.exists(), "a live download's temp file must stay");
+        handle.cancel();
+        task.await
+            .unwrap()
+            .expect_err("download should be cancelled");
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    // A download can be a custom model from a private URL.
+    #[cfg(unix)]
+    #[test]
+    fn download_temp_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let temp = TempDownloadFile::create_in(dir.path()).unwrap();
+        let mode = temp.file.as_file().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn download_without_a_parent_directory_fails() {
+        let url = serve_once("200 OK", "application/octet-stream", b"model".to_vec());
+        let error = download_model(&url, Path::new("tiny.bin"), None, None, None)
+            .await
+            .expect_err("a bare file name has no models directory");
+        assert!(error.to_string().contains("no parent directory"));
+    }
+
+    /// A stored entry as ostt 0.0.37 wrote it, without `streaming`.
+    fn legacy_entry_json(entry: &RegistryEntry) -> serde_json::Value {
+        let mut value = serde_json::to_value(entry).unwrap();
+        value.as_object_mut().unwrap().remove("streaming");
+        value
+    }
+
+    // The Omarchy plugin and the model screen offer streaming only for models
+    // that record it, so a streaming custom model registered before ostt
+    // recorded it must not stay non-streaming.
+    #[test]
+    fn load_state_records_streaming_of_older_custom_models_once() {
+        with_isolated_data_dir(|_| {
+            let legacy = registry_entry("legacy-streaming");
+            let not_installed = registry_entry("not-installed");
+            let recorded = registry_entry("recorded");
+            let document = serde_json::json!({
+                "version": 1,
+                "custom_models": [
+                    legacy_entry_json(&legacy),
+                    legacy_entry_json(&not_installed),
+                    serde_json::to_value(&recorded).unwrap(),
+                ],
+            });
+            fs::create_dir_all(models_dir()).unwrap();
+            fs::write(state_path(), serde_json::to_vec(&document).unwrap()).unwrap();
+            for entry in [&legacy, &recorded] {
+                fs::write(model_destination(entry), [1]).unwrap();
+            }
+            let inspected = Mutex::new(Vec::new());
+
+            let state = load_state_with(|_, path| {
+                inspected.lock().unwrap().push(path.to_path_buf());
+                Ok(true)
+            });
+
+            assert_eq!(*inspected.lock().unwrap(), [model_destination(&legacy)]);
+            let streaming: Vec<_> = state
+                .custom_models
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.streaming))
+                .collect();
+            assert_eq!(
+                streaming,
+                [
+                    ("legacy-streaming", true),
+                    ("not-installed", false),
+                    ("recorded", false)
+                ]
+            );
+            let state = load_state_with(|_, _| panic!("streaming is recorded now"));
+            assert!(state.custom_models[0].streaming);
+        });
+    }
+
+    // The Omarchy plugin asks `ostt model current --format json` before every
+    // dictation, with a short timeout: a registry cached by an older version
+    // must be resolved locally, and only once.
+    #[test]
+    fn is_model_streaming_inspects_a_model_from_an_older_registry_cache_once() {
+        with_isolated_data_dir(|_| {
+            let mut nemotron = remote_registry_entry("nemotron-streaming");
+            nemotron.provider_id = "parakeet".to_string();
+            let mut not_installed = remote_registry_entry("not-installed");
+            not_installed.provider_id = "parakeet".to_string();
+            fs::create_dir_all(models_dir()).unwrap();
+            fs::write(
+                registry_cache_path(),
+                serde_json::to_vec(&[
+                    legacy_entry_json(&nemotron),
+                    legacy_entry_json(&not_installed),
+                ])
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(model_destination(&nemotron), [1]).unwrap();
+            let inspected = Mutex::new(Vec::new());
+            let inspect = |entry: &RegistryEntry, _: &Path| {
+                inspected.lock().unwrap().push(entry.id.clone());
+                Ok(true)
+            };
+
+            assert!(is_model_streaming_with(
+                "parakeet",
+                "nemotron-streaming",
+                inspect
+            ));
+            assert!(!is_model_streaming_with(
+                "parakeet",
+                "not-installed",
+                inspect
+            ));
+            assert!(is_model_streaming_with(
+                "parakeet",
+                "nemotron-streaming",
+                |_, _| { panic!("streaming is recorded now") }
+            ));
+
+            assert_eq!(*inspected.lock().unwrap(), ["nemotron-streaming"]);
+            let stored: Vec<serde_json::Value> =
+                serde_json::from_slice(&fs::read(registry_cache_path()).unwrap()).unwrap();
+            assert_eq!(stored[0]["streaming"], true);
+            assert!(
+                !records_streaming(&stored[1]),
+                "a model not inspected stays unknown"
+            );
+        });
+    }
+
+    #[test]
+    fn whisper_models_are_not_loaded_to_learn_they_do_not_stream() {
+        let entry = registry_entry("large-v3");
+        assert!(!inspect_streaming(&entry, Path::new("/nonexistent/large-v3.bin")).unwrap());
     }
 }

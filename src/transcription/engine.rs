@@ -7,11 +7,12 @@ use std::sync::Once;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 use transcribe_cpp::{
-    Backend, CancelToken, Error, Feature, Model, ModelOptions, RunExtension, RunOptions,
-    StreamOptions, WhisperRunOptions,
+    Backend, CancelToken, Error, Feature, Model, ModelOptions, RunExtension, RunOptions, Session,
+    Stream, StreamOptions, WhisperRunOptions,
 };
 
 use crate::transcription::local_models::ModelError;
+use crate::transcription::long_audio::{self, SegmentedText, StreamSegmenter};
 
 /// Settings for one local transcription run, also sent to the daemon with each
 /// request. `#[serde(default)]` lets a daemon from another version accept it.
@@ -67,9 +68,17 @@ fn init() {
     });
 }
 
-/// Identifies the local provider for a downloaded model file from its
-/// architecture. Loading the model also verifies the file is usable.
-pub(crate) fn provider_for_model_file(path: &Path) -> anyhow::Result<&'static str> {
+/// Metadata discovered by loading a local model file on CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalModelInspection {
+    pub(crate) provider_id: &'static str,
+    pub(crate) streaming: bool,
+}
+
+/// Identifies the local provider and streaming capability for a downloaded
+/// model file from its architecture. Loading the model also verifies the file
+/// is usable.
+pub(crate) fn inspect_model_file(path: &Path) -> anyhow::Result<LocalModelInspection> {
     init();
     // CPU only: detection must not compete with a running daemon for GPU memory.
     let options = ModelOptions {
@@ -78,20 +87,36 @@ pub(crate) fn provider_for_model_file(path: &Path) -> anyhow::Result<&'static st
     };
     let model =
         Model::load_with(path, &options).map_err(|err| ModelError::LoadFailed(err.to_string()))?;
-    provider_for_arch(&model.arch())
+    let provider_id = provider_for_arch(&model.arch())?;
+    let streaming = supports_streaming(&model)?;
+    Ok(LocalModelInspection {
+        provider_id,
+        streaming,
+    })
+}
+
+/// Whether the loaded model can run `ostt transcribe - --stream`.
+fn supports_streaming(model: &Model) -> anyhow::Result<bool> {
+    let caps = model
+        .capabilities()
+        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
+    Ok(caps.supports_streaming)
 }
 
 fn provider_for_arch(arch: &str) -> anyhow::Result<&'static str> {
     match arch {
         "whisper" => Ok("whisper"),
         "parakeet" => Ok("parakeet"),
+        "moonshine" | "moonshine_streaming" => Ok("moonshine"),
+        "voxtral" | "voxtral_realtime" => Ok("voxtral"),
         other => anyhow::bail!(
-            "Unsupported local model type '{other}'. Supported types: Whisper and Parakeet."
+            "Unsupported local model type '{other}'. Supported types: Whisper, Parakeet, Moonshine, and Voxtral."
         ),
     }
 }
 
-/// Transcribes 16 kHz mono samples with a loaded model.
+/// Transcribes 16 kHz mono samples with a loaded model. Audio longer than the
+/// model takes in one decode is transcribed in chunks split at pauses.
 pub(crate) fn transcribe(
     model: &Model,
     samples: &[f32],
@@ -102,8 +127,62 @@ pub(crate) fn transcribe(
         .map_err(|err| anyhow::anyhow!("Failed to create transcription session: {err}"))?;
     let arch = model.arch();
     let options = run_options(&arch, |feature| model.supports(feature), config);
-    let transcript = match session.run(samples, &options) {
-        Ok(transcript) => transcript,
+    let max_audio_ms = max_audio_ms(model)?;
+    let text = match long_audio::hard_chunk_limit(&arch, max_audio_ms) {
+        Some(limit) if samples.len() > limit => {
+            transcribe_in_chunks(&mut session, samples, limit, &options)?
+        }
+        _ => match run_once(&mut session, samples, &options) {
+            Ok(text) => text,
+            // The model reported a limit that ostt does not split for up front.
+            Err(err @ Error::InputTooLong(_)) => {
+                let Some(limit) = long_audio::chunk_limit(max_audio_ms) else {
+                    anyhow::bail!("Transcription failed: {err}");
+                };
+                tracing::warn!("{err}; transcribing in chunks instead");
+                transcribe_in_chunks(&mut session, samples, limit, &options)?
+            }
+            Err(err) => anyhow::bail!("Transcription failed: {err}"),
+        },
+    };
+    let text = text.trim();
+    if arch == "whisper" {
+        // Whisper invents text such as "[BLANK_AUDIO]" for silence.
+        return Ok(
+            crate::transcription::api::local::filter_obvious_hallucination(text)
+                .unwrap_or_default(),
+        );
+    }
+    Ok(text.to_string())
+}
+
+/// Transcribes `samples` as chunks of at most `limit` samples, split at pauses.
+fn transcribe_in_chunks(
+    session: &mut Session,
+    samples: &[f32],
+    limit: usize,
+    options: &RunOptions,
+) -> anyhow::Result<String> {
+    let chunks = long_audio::split_at_pauses(samples, limit);
+    tracing::info!(
+        "transcribing {:.1} s of audio in {} chunks",
+        samples.len() as f64 / 16_000.0,
+        chunks.len()
+    );
+    let texts = chunks
+        .into_iter()
+        .map(|chunk| {
+            run_once(session, chunk, options)
+                .map_err(|err| anyhow::anyhow!("Transcription failed: {err}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(long_audio::join_texts(texts.iter().map(String::as_str)))
+}
+
+/// Runs one decode and returns its text.
+fn run_once(session: &mut Session, samples: &[f32], options: &RunOptions) -> Result<String, Error> {
+    match session.run(samples, options) {
+        Ok(transcript) => Ok(transcript.text),
         // The engine stopped early but kept what it decoded; losing a whole
         // recording would be worse than returning an incomplete transcript.
         Err(
@@ -117,19 +196,18 @@ pub(crate) fn transcribe(
             }),
         ) => {
             tracing::warn!("returning partial transcript: {err}");
-            (**partial).clone()
+            Ok(partial.text.clone())
         }
-        Err(err) => anyhow::bail!("Transcription failed: {err}"),
-    };
-    let text = transcript.text.trim();
-    if arch == "whisper" {
-        // Whisper invents text such as "[BLANK_AUDIO]" for silence.
-        return Ok(
-            crate::transcription::api::local::filter_obvious_hallucination(text)
-                .unwrap_or_default(),
-        );
+        Err(err) => Err(err),
     }
-    Ok(text.to_string())
+}
+
+/// The longest audio the model takes in one decode, in ms; 0 for no limit.
+fn max_audio_ms(model: &Model) -> anyhow::Result<i64> {
+    let caps = model
+        .capabilities()
+        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
+    Ok(caps.max_audio_ms)
 }
 
 /// Incremental text snapshot published while streaming audio. Each snapshot
@@ -242,6 +320,10 @@ pub(crate) async fn start_stream(
 /// Runs a streaming session on `model` until [`StreamInput::End`] and returns
 /// the final transcript. Sends `ready` once the native stream has begun, and
 /// publishes each change of the text to `partial` without blocking.
+///
+/// A model with a hard input limit streams in segments: at a pause after
+/// about 30 seconds, and before the limit at the latest, the native stream is
+/// finalized and a new one begun on the same session.
 fn run_stream(
     model: &Model,
     model_display: &str,
@@ -251,43 +333,45 @@ fn run_stream(
     ready: oneshot::Sender<()>,
     partial: &watch::Sender<PartialTranscript>,
 ) -> anyhow::Result<String> {
-    let not_supported = || {
-        anyhow::Error::new(crate::error::StreamingNotSupported(format!(
-            "Model '{model_display}' does not support streaming transcription."
-        )))
-    };
-    let capabilities = model
-        .capabilities()
-        .map_err(|err| anyhow::anyhow!("Failed to read model capabilities: {err}"))?;
-    if !capabilities.supports_streaming {
-        return Err(not_supported());
+    if !supports_streaming(model)? {
+        return Err(streaming_not_supported(model_display));
     }
 
     let mut session = model
         .session()
         .map_err(|err| anyhow::anyhow!("Failed to create transcription session: {err}"))?;
     session.set_cancel_token(cancel);
-    let run_opts = run_options(&model.arch(), |feature| model.supports(feature), config);
-    let mut stream = session
-        .stream(&run_opts, &StreamOptions::default())
-        .map_err(|err| match err {
-            Error::NotImplemented(_) => not_supported(),
-            other => anyhow::anyhow!("Failed to start streaming transcription: {other}"),
-        })?;
+    let arch = model.arch();
+    let run_opts = run_options(&arch, |feature| model.supports(feature), config);
+    let mut segmenter =
+        long_audio::hard_chunk_limit(&arch, max_audio_ms(model)?).map(StreamSegmenter::new);
+    let mut text = SegmentedText::default();
+    let mut stream = begin_stream(&mut session, &run_opts, model_display)?;
     let _ = ready.send(());
 
     loop {
         match audio.blocking_recv() {
             Some(StreamInput::Audio(samples)) => {
-                let update = stream
-                    .feed(&samples)
-                    .map_err(|err| anyhow::anyhow!("Streaming transcription failed: {err}"))?;
-                if update.committed_changed || update.tentative_changed {
-                    let text = stream.text();
-                    partial.send_replace(PartialTranscript {
-                        committed: text.committed,
-                        tentative: text.tentative,
-                    });
+                let mut rest = samples.as_slice();
+                while !rest.is_empty() {
+                    let rollover = segmenter.as_mut().and_then(|s| s.take(rest));
+                    let (segment_audio, next) = rest.split_at(rollover.unwrap_or(rest.len()));
+                    rest = next;
+                    let update = stream
+                        .feed(segment_audio)
+                        .map_err(|err| anyhow::anyhow!("Streaming transcription failed: {err}"))?;
+                    if update.committed_changed || update.tentative_changed {
+                        let current = stream.text();
+                        partial.send_replace(text.partial(current.committed, current.tentative));
+                    }
+                    if rollover.is_some() {
+                        text.finish_segment(&finalize(&mut stream)?);
+                        drop(stream);
+                        warn_if_truncated(&session);
+                        tracing::debug!("streaming: rolled over to a new segment");
+                        partial.send_replace(text.partial(String::new(), String::new()));
+                        stream = begin_stream(&mut session, &run_opts, model_display)?;
+                    }
                 }
             }
             Some(StreamInput::End) => break,
@@ -295,13 +379,52 @@ fn run_stream(
         }
     }
 
+    text.finish_segment(&finalize(&mut stream)?);
+    drop(stream);
+    warn_if_truncated(&session);
+    Ok(text.into_text())
+}
+
+/// Begins a native stream on `session`.
+fn begin_stream<'s>(
+    session: &'s mut Session,
+    run_opts: &RunOptions,
+    model_display: &str,
+) -> anyhow::Result<Stream<'s>> {
+    session
+        .stream(run_opts, &StreamOptions::default())
+        .map_err(|err| match err {
+            Error::NotImplemented(_) => streaming_not_supported(model_display),
+            other => anyhow::anyhow!("Failed to start streaming transcription: {other}"),
+        })
+}
+
+fn streaming_not_supported(model_display: &str) -> anyhow::Error {
+    anyhow::Error::new(crate::error::StreamingNotSupported(format!(
+        "Model '{model_display}' does not support streaming transcription."
+    )))
+}
+
+/// Ends a native stream and returns its final text.
+fn finalize(stream: &mut Stream<'_>) -> anyhow::Result<String> {
     stream
         .finalize()
         .map_err(|err| anyhow::anyhow!("Failed to finalize streaming transcription: {err}"))?;
     // `committed` is only ever appended to, so it can drift from the model's
     // authoritative full text (F0 saw "America," vs "Americans,"); `full` is
     // the transcript.
-    Ok(stream.text().full.trim().to_string())
+    Ok(stream.text().full)
+}
+
+/// Logs when the session's last stream stopped transcribing before the end
+/// of its audio, so a shortened transcript is never silent.
+fn warn_if_truncated(session: &Session) {
+    if session.was_truncated() {
+        tracing::warn!(
+            "streaming: a segment's transcript is incomplete: the model reached its input \
+             limit, its output budget, or began repeating itself"
+        );
+    }
 }
 
 /// Describes the backend and device a loaded model runs on, for logs and status.
@@ -422,9 +545,24 @@ mod tests {
     fn custom_models_are_filed_under_the_provider_matching_their_architecture() {
         assert_eq!(provider_for_arch("whisper").unwrap(), "whisper");
         assert_eq!(provider_for_arch("parakeet").unwrap(), "parakeet");
+        assert_eq!(provider_for_arch("moonshine").unwrap(), "moonshine");
+        assert_eq!(
+            provider_for_arch("moonshine_streaming").unwrap(),
+            "moonshine"
+        );
+        assert_eq!(provider_for_arch("voxtral").unwrap(), "voxtral");
+        assert_eq!(provider_for_arch("voxtral_realtime").unwrap(), "voxtral");
         // Other families load in the engine but have no provider, params or
         // UI support yet, so they must be refused rather than filed as Whisper.
-        assert!(provider_for_arch("moonshine").is_err());
+        assert!(provider_for_arch("unknown-arch").is_err());
+    }
+
+    #[test]
+    fn inspect_model_file_rejects_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("bad.gguf");
+        std::fs::write(&corrupt, b"not a real gguf model").unwrap();
+        assert!(inspect_model_file(&corrupt).is_err());
     }
 
     #[test]
@@ -434,7 +572,7 @@ mod tests {
             prompt: Some("A Rust code review.".to_string()),
             ..Default::default()
         };
-        // Whisper renders both into its prompt slot as "Glossary: OSTT A Rust code review."
+        // Whisper renders both into its prompt slot as "OSTT A Rust code review."
         let options = run_options("whisper", |_| true, &config);
         assert_eq!(options.vocabulary, ["OSTT"]);
         assert_eq!(options.prompt.as_deref(), Some("A Rust code review."));
