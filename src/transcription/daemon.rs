@@ -536,7 +536,7 @@ async fn wait_for_client_disconnect(stream: &UnixStream) {
         match res {
             Ok(0) => return,
             Ok(_) => {
-                // Unexpected unread data before handshake finished; yield rather than spin.
+                // Unexpected data after the request; yield rather than spin.
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             Err(err)
@@ -954,8 +954,15 @@ mod tests {
         read_framed(&mut client).await.unwrap();
         client.write_all(&0u32.to_le_bytes()).await.unwrap();
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(published.load(Ordering::SeqCst));
+        // The session publishes everything while the client reads nothing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !published.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the session waited for a stalled client"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
 
         let mut partials = 0;
         loop {
@@ -1039,94 +1046,108 @@ mod tests {
         );
     }
 
+    /// The race `wait_for_transcription` guards against: it checks that no
+    /// stream holds the slot, then a stream takes the slot as its holder
+    /// releases it. Without the `stream_started` wakeup the transcription would
+    /// wait behind the stream.
+    #[tokio::test]
+    async fn a_waiting_transcription_is_refused_when_a_stream_takes_the_slot() {
+        let slot = InferenceSlot::new();
+        // A file transcription holds the slot, so the new one starts waiting.
+        let held = slot.permit.try_acquire().unwrap();
+        let waiting = slot.wait_for_transcription();
+        tokio::pin!(waiting);
+        assert!(timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err());
+
+        // What `try_stream` does when it wins the slot.
+        slot.streaming.store(true, Ordering::SeqCst);
+        slot.stream_started.notify_waiters();
+        let permit = timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .expect("the stream's start wakes the waiting transcription");
+        assert!(permit.is_none());
+        drop(held);
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn wait_for_client_disconnect_yields_under_contended_lock_and_wakes_on_eof() {
+    async fn wait_for_client_disconnect_yields_while_a_transcription_waits_and_wakes_on_eof() {
         async fn send_raw_frame(stream: &mut UnixStream, payload: &[u8]) {
             let len = payload.len() as u32;
             stream.write_all(&len.to_le_bytes()).await.unwrap();
             stream.write_all(payload).await.unwrap();
         }
+        /// Waits for the slot as `handle_connection` does for a transcription:
+        /// `Some(true)` if it got the slot, `None` if the client left.
+        async fn wait_for_slot(slot: &InferenceSlot, server: &UnixStream) -> Option<bool> {
+            tokio::select! {
+                permit = slot.wait_for_transcription() => Some(permit.is_some()),
+                () = wait_for_client_disconnect(server) => None,
+            }
+        }
+        let frame = br#"{"type":"transcribe","audio_path":"/a.wav"}"#;
 
-        // 1. After reading StreamBegin with `read_framed`, Tokio's cached READABLE bit
-        // remains set. `wait_for_client_disconnect` must clear readiness via `try_io` so
-        // `tokio::select!` yields and acquires `inference_lock` as soon as it frees.
+        // 1. After the request is read with `read_framed`, Tokio's cached
+        // READABLE bit remains set. `wait_for_client_disconnect` must clear it
+        // via `try_io`, so the select yields and gets the slot once it frees.
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let frame = br#"{"type":"stream_begin","config":{}}"#;
         send_raw_frame(&mut client, frame).await;
         let _ = read_framed(&mut server).await.unwrap();
 
-        let lock = Arc::new(Semaphore::new(1));
-        let held = lock.clone().acquire_owned().await.unwrap();
+        let slot = Arc::new(InferenceSlot::new());
+        let releaser_slot = Arc::clone(&slot);
         let releaser = tokio::spawn(async move {
+            let held = releaser_slot.permit.try_acquire().unwrap();
             tokio::time::sleep(Duration::from_millis(40)).await;
             drop(held);
         });
-
-        let acquired = timeout(Duration::from_secs(1), async {
-            tokio::select! {
-                permit = lock.acquire() => {
-                    let _ = permit.unwrap();
-                    true
-                }
-                _ = wait_for_client_disconnect(&server) => false,
-            }
-        })
-        .await
-        .expect("select must not spin or starve inference_lock");
+        tokio::task::yield_now().await;
+        let waited = timeout(Duration::from_secs(1), wait_for_slot(&slot, &server))
+            .await
+            .expect("select must not spin or starve the slot");
         releaser.await.unwrap();
-        assert!(
-            acquired,
-            "connected client must acquire inference_lock once released"
+        assert_eq!(
+            waited,
+            Some(true),
+            "a connected client gets the slot once it frees"
         );
 
-        // 2. If the client disconnects while inference_lock remains held,
-        // `wait_for_client_disconnect` wakes promptly without waiting for the lock.
-        let _held = lock.acquire().await.unwrap();
+        // 2. If the client disconnects while the slot stays held,
+        // `wait_for_client_disconnect` wakes promptly.
+        let _held = slot.permit.try_acquire().unwrap();
         let dropper = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(40)).await;
             drop(client);
         });
-
-        let disconnected = timeout(Duration::from_secs(1), async {
-            tokio::select! {
-                _ = lock.acquire() => false,
-                _ = wait_for_client_disconnect(&server) => true,
-            }
-        })
-        .await
-        .expect("select must wake promptly when client disconnects");
+        let waited = timeout(Duration::from_secs(1), wait_for_slot(&slot, &server))
+            .await
+            .expect("select must wake promptly when the client disconnects");
         dropper.await.unwrap();
-        assert!(
-            disconnected,
-            "client EOF must wake wait_for_client_disconnect while lock is held"
+        assert_eq!(
+            waited, None,
+            "client EOF ends the wait while the slot is held"
         );
 
-        // 3. Even if a misbehaving client sends bytes before handshake completes,
-        // `wait_for_client_disconnect` yields rather than starving `inference_lock`.
+        // 3. A misbehaving client that sends bytes after its request does not
+        // make the wait starve the slot either.
         let (mut client, mut server) = UnixStream::pair().unwrap();
         send_raw_frame(&mut client, frame).await;
         let _ = read_framed(&mut server).await.unwrap();
         client.write_all(&[0x01, 0x02]).await.unwrap();
 
-        let lock = Arc::new(Semaphore::new(1));
-        let held = lock.clone().acquire_owned().await.unwrap();
+        let slot = Arc::new(InferenceSlot::new());
+        let releaser_slot = Arc::clone(&slot);
         let releaser = tokio::spawn(async move {
+            let held = releaser_slot.permit.try_acquire().unwrap();
             tokio::time::sleep(Duration::from_millis(40)).await;
             drop(held);
         });
-
-        let acquired = timeout(Duration::from_secs(1), async {
-            tokio::select! {
-                permit = lock.acquire() => {
-                    let _ = permit.unwrap();
-                    true
-                }
-                _ = wait_for_client_disconnect(&server) => false,
-            }
-        })
-        .await
-        .expect("select must not starve inference_lock when extra bytes are buffered");
+        tokio::task::yield_now().await;
+        let waited = timeout(Duration::from_secs(1), wait_for_slot(&slot, &server))
+            .await
+            .expect("select must not starve the slot when extra bytes are buffered");
         releaser.await.unwrap();
-        assert!(acquired);
+        assert_eq!(waited, Some(true));
     }
 }

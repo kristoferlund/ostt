@@ -183,7 +183,8 @@ impl StreamEvents {
 pub(crate) struct StreamWorker {
     pub(crate) audio: mpsc::Sender<StreamInput>,
     pub(crate) events: StreamEvents,
-    /// Aborts an in-flight feed or finalize, e.g. when the client is gone.
+    /// Aborts an in-flight feed or finalize. The daemon cancels when its
+    /// client is gone; in-process, the session ends with ostt.
     pub(crate) cancel: CancelToken,
     pub(crate) handle: tokio::task::JoinHandle<()>,
 }
