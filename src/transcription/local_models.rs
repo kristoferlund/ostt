@@ -102,6 +102,25 @@ pub fn daemon_socket_path() -> PathBuf {
     crate::app_dirs::data_dir().join("ostt-daemon.sock")
 }
 
+/// Checks that the daemon can listen on `socket_path`.
+///
+/// A Unix socket path is limited to about 104 bytes on macOS and 108 on
+/// Linux, so a deeply nested data directory can make it too long. The OS
+/// error for that ("path must be shorter than SUN_LEN") does not say which
+/// path or what to do.
+pub fn check_daemon_socket_path(socket_path: &Path) -> anyhow::Result<()> {
+    std::os::unix::net::SocketAddr::from_pathname(socket_path)
+        .map(drop)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "The daemon socket path is too long for a Unix socket ({} bytes): {}\n\
+                 Set XDG_DATA_HOME to a shorter directory to use the daemon.",
+                socket_path.as_os_str().len(),
+                socket_path.display()
+            )
+        })
+}
+
 /// Returns the path of the PID file written by the local model daemon.
 pub fn daemon_pid_path() -> PathBuf {
     crate::app_dirs::data_dir().join("ostt-daemon.pid")
@@ -1033,6 +1052,17 @@ mod tests {
         });
 
         url
+    }
+
+    #[test]
+    fn daemon_socket_path_check_names_a_path_too_long_for_a_unix_socket() {
+        assert!(check_daemon_socket_path(Path::new("/tmp/ostt/ostt-daemon.sock")).is_ok());
+
+        let long = PathBuf::from(format!("/{}/ostt-daemon.sock", "d".repeat(120)));
+        let message = check_daemon_socket_path(&long).unwrap_err().to_string();
+        assert!(message.contains("too long for a Unix socket"), "{message}");
+        assert!(message.contains(&long.display().to_string()), "{message}");
+        assert!(message.contains("XDG_DATA_HOME"), "{message}");
     }
 
     #[test]

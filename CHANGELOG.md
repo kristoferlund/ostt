@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Piping ostt into a command that stops reading early, such as `ostt daemon status | head -1`, no longer ends with a "failed printing to stdout: Broken pipe" panic. ostt now exits quietly with status 0.
+- When the OSTT data directory is nested so deeply that the daemon's socket path is too long for a Unix socket (about 104 bytes on macOS, 108 on Linux), `ostt daemon start` now says so and names the path, instead of failing with "path must be shorter than SUN_LEN" or timing out. The daemon also checks this before it loads the model.
 
 ## 0.0.37 - 2026-12-02
 

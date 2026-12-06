@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use crate::transcription::api::local::{load_audio_for_whisper, validate_local_audio_format};
 use crate::transcription::engine::LocalTranscriptionConfig;
 use crate::transcription::local_models::{
-    daemon_pid_path, daemon_socket_path, resolve_installed_model_path,
+    check_daemon_socket_path, daemon_pid_path, daemon_socket_path, resolve_installed_model_path,
 };
 use transcribe_cpp::Model;
 
@@ -129,6 +129,8 @@ impl Drop for CleanupFiles {
 pub async fn run(model_id: &str, idle_timeout_secs: Option<u64>) -> anyhow::Result<()> {
     let socket_path = daemon_socket_path();
     let pid_path = daemon_pid_path();
+    // Before loading a multi-GB model only to fail binding the socket.
+    check_daemon_socket_path(&socket_path)?;
 
     // The socket is in the private data directory, so only this user can
     // connect and have the daemon transcribe.

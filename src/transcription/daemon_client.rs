@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::transcription::engine::LocalTranscriptionConfig;
 
-use super::local_models::{daemon_pid_path, daemon_socket_path};
+use super::local_models::{check_daemon_socket_path, daemon_pid_path, daemon_socket_path};
 
 /// Upper bound on a daemon response frame (16 MiB).
 const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -125,6 +125,7 @@ pub async fn ensure_daemon(model_id: &str, idle_timeout_secs: Option<u64>) -> an
         let _ = shutdown_daemon().await;
     }
 
+    check_daemon_socket_path(&daemon_socket_path())?;
     spawn_daemon_process(model_id, idle_timeout_secs)?;
     wait_for_daemon(model_id, Duration::from_secs(20)).await
 }
