@@ -31,26 +31,10 @@ pub(super) async fn transcribe(
     let total_timeout = Duration::from_secs(config.timeout_secs.unwrap_or(120));
     let deadline = tokio::time::Instant::now() + total_timeout;
 
-    let output = tokio::time::timeout_at(
-        deadline,
-        tokio::process::Command::new(crate::recording::find_ffmpeg()?)
-            .args(["-nostdin", "-v", "error", "-i"])
-            .arg(audio_path)
-            .args(["-vn", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("Timed out decoding audio for Berget realtime")?
-    .context("Failed to decode audio for Berget realtime")?;
-    if !output.status.success() {
-        bail!(
-            "Failed to decode audio for Berget realtime: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    if output.stdout.is_empty() {
+    let pcm = tokio::time::timeout_at(deadline, decode_pcm_24k(audio_path))
+        .await
+        .context("Timed out decoding audio for Berget realtime")??;
+    if pcm.is_empty() {
         bail!("Audio file contains no samples");
     }
 
@@ -97,7 +81,7 @@ pub(super) async fn transcribe(
     let upload = async {
         // 200 ms of PCM16 per message. Read responses concurrently to avoid backpressure,
         // and flush any server Ping frames as Pongs while waiting for the final transcript.
-        for chunk in output.stdout.chunks(9600) {
+        for chunk in pcm.chunks(9600) {
             while let Ok(payload) = pong_rx.try_recv() {
                 sender.send(Message::Pong(payload.into())).await?;
             }
@@ -194,6 +178,52 @@ async fn final_transcript_until(
                 .to_string());
         }
     }
+}
+
+/// Berget's realtime API takes 24 kHz mono 16-bit PCM.
+const REALTIME_SAMPLE_RATE: u32 = 24_000;
+
+/// Decodes `audio_path` to the little-endian PCM bytes the realtime API takes,
+/// with OSTT's own decoders, or with ffmpeg for a format they do not read.
+async fn decode_pcm_24k(audio_path: &Path) -> anyhow::Result<Vec<u8>> {
+    let path = audio_path.to_path_buf();
+    let decoded = tokio::task::spawn_blocking(move || {
+        crate::audio::decode::decode_file_to_mono(&path, REALTIME_SAMPLE_RATE)
+    })
+    .await
+    .context("Failed to decode audio for Berget realtime")?;
+    let err = match decoded {
+        Ok(samples) => {
+            return Ok(samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect());
+        }
+        Err(err) => err,
+    };
+    let Ok(ffmpeg) = crate::recording::find_ffmpeg() else {
+        return Err(err.without_ffmpeg(audio_path, "Berget realtime"));
+    };
+    tracing::info!(
+        "OSTT could not read {} itself ({err}); decoding it with ffmpeg",
+        audio_path.display()
+    );
+    let output = tokio::process::Command::new(ffmpeg)
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(audio_path)
+        .args(["-vn", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("Failed to decode audio for Berget realtime")?;
+    if !output.status.success() {
+        bail!(
+            "Failed to decode audio for Berget realtime: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]

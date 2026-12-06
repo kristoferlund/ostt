@@ -352,8 +352,8 @@ async fn transcribe(
     let context = transcription::build_context(config_data, model_override, param_overrides)?;
 
     // Local models need a 16 kHz mono 16-bit PCM WAV. Stdin, raw PCM, and audio
-    // files in any other format go through a temporary file (converted with ffmpeg
-    // when needed), so `ostt transcribe clip.mp3` and `ostt transcribe - < clip.mp3`
+    // files in any other format go through a temporary file (decoded by OSTT, or
+    // by ffmpeg for formats OSTT does not read), so `ostt transcribe clip.mp3` and `ostt transcribe - < clip.mp3`
     // behave the same.
     let is_local = context.config.provider.is_local();
     let convert_file_for_local =
@@ -361,7 +361,7 @@ async fn transcribe(
     let use_temp_audio = from_stdin || input_format.is_some() || convert_file_for_local;
 
     // Fail fast if a local model is not downloaded, before blocking on stdin or
-    // invoking ffmpeg. Checked for every local input so the error is the same
+    // converting audio. Checked for every local input so the error is the same
     // whichever way the audio arrives.
     if is_local {
         crate::transcription::local_models::resolve_installed_model_path(
@@ -564,8 +564,7 @@ async fn prepare_temp_audio_input(
 
     // Local models require a complete 16 kHz mono 16-bit PCM WAV. If the stdin/PCM
     // input is already in that format (e.g. default 16 kHz s16le or a complete
-    // 16 kHz mono WAV), use it directly without invoking ffmpeg; otherwise
-    // transcode/resample via ffmpeg.
+    // 16 kHz mono WAV), use it directly; otherwise decode and resample it.
     if is_local_provider && !is_ready_local_wav(temp_path.path()) {
         let runtime_dir = crate::app_dirs::runtime_dir();
         crate::app_dirs::private_dir(&runtime_dir)?;
@@ -582,7 +581,7 @@ async fn prepare_temp_audio_input(
 ///
 /// Streaming/non-seekable WAV writers often emit placeholder `data` sizes (e.g.
 /// `0x7FFFF000` or `0`), which pass header-only checks but fail or produce empty
-/// reads in `hound`; returning `false` routes those through `ffmpeg`.
+/// reads in `hound`; returning `false` decodes them into a new WAV.
 fn is_ready_local_wav(path: &Path) -> bool {
     if crate::transcription::api::local::validate_local_audio_format(path).is_err() {
         return false;
@@ -604,17 +603,42 @@ fn is_ready_local_wav(path: &Path) -> bool {
     file_len.saturating_sub(data_offset) >= data_bytes
 }
 
+/// Converts `input_path` to a temporary 16 kHz mono WAV for a local model.
+///
+/// OSTT's own decoders read the common formats. Anything they do not, such
+/// as AMR, WMA or Speex, goes to ffmpeg when it is installed.
 async fn convert_to_local_wav(
     input_path: &Path,
     runtime_dir: &Path,
 ) -> Result<TrackedTempPath, anyhow::Error> {
-    let ffmpeg_path = crate::recording::find_ffmpeg().map_err(|err| {
-        anyhow::anyhow!(
-            "ffmpeg is required to convert this audio to 16 kHz mono WAV for local transcription: {err}"
-        )
-    })?;
+    let output_temp = new_local_wav_temp(runtime_dir)?;
+    let input = input_path.to_path_buf();
+    let output = output_temp.path().to_path_buf();
+    let decoded = tokio::task::spawn_blocking(move || {
+        crate::audio::decode_to_wav(&input, &output, LOCAL_SAMPLE_RATE)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to convert audio for local transcription: {e}"))?;
 
-    let output_temp = TrackedTempPath::new(
+    let err = match decoded {
+        Ok(()) => return Ok(output_temp),
+        Err(err) => err,
+    };
+    let Ok(ffmpeg_path) = crate::recording::find_ffmpeg() else {
+        return Err(err.without_ffmpeg(input_path, "local transcription"));
+    };
+    tracing::info!(
+        "OSTT could not read {} itself ({err}); converting it with ffmpeg",
+        input_path.display()
+    );
+    convert_to_local_wav_with_ffmpeg(&ffmpeg_path, input_path, output_temp).await
+}
+
+/// Sample rate of the WAV local models read.
+const LOCAL_SAMPLE_RATE: u32 = 16_000;
+
+fn new_local_wav_temp(runtime_dir: &Path) -> Result<TrackedTempPath, anyhow::Error> {
+    Ok(TrackedTempPath::new(
         tempfile::Builder::new()
             .prefix("ostt-stdin-local-")
             .suffix(".wav")
@@ -626,13 +650,20 @@ async fn convert_to_local_wav(
                 )
             })?
             .into_temp_path(),
-    );
+    ))
+}
+
+async fn convert_to_local_wav_with_ffmpeg(
+    ffmpeg_path: &Path,
+    input_path: &Path,
+    output_temp: TrackedTempPath,
+) -> Result<TrackedTempPath, anyhow::Error> {
     let output_path = output_temp.path();
 
     #[cfg(unix)]
     let ending = crate::process::group::EndSignals::register()?;
 
-    let mut command = tokio::process::Command::new(&ffmpeg_path);
+    let mut command = tokio::process::Command::new(ffmpeg_path);
     command
         .args(["-nostdin", "-v", "error", "-y", "-i"])
         .arg(input_path)
@@ -1202,10 +1233,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn convert_to_local_wav_resamples_48khz_wav_for_local_models_when_ffmpeg_exists() {
-        if crate::recording::find_ffmpeg().is_err() {
-            return;
-        }
+    async fn convert_to_local_wav_resamples_48khz_wav_for_local_models() {
         let dir = tempfile::tempdir().unwrap();
         let samples = vec![0i16; 4800]; // 100 ms of 48 kHz mono audio
         let mut raw_pcm = Vec::with_capacity(samples.len() * 2);
@@ -1219,7 +1247,7 @@ mod tests {
         let converted_path = {
             let converted = convert_to_local_wav(input_wav.path(), dir.path())
                 .await
-                .expect("ffmpeg converts 48 kHz WAV to 16 kHz mono WAV");
+                .expect("48 kHz WAV converts to 16 kHz mono WAV");
             assert!(is_ready_local_wav(converted.path()));
             converted.path().to_path_buf()
         };
@@ -1231,9 +1259,6 @@ mod tests {
 
     #[tokio::test]
     async fn local_model_file_in_another_format_is_converted_and_source_is_kept() {
-        if crate::recording::find_ffmpeg().is_err() {
-            return;
-        }
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("clip-48k.wav");
         let spec = hound::WavSpec {
@@ -1252,7 +1277,7 @@ mod tests {
         let converted_path = {
             let converted = prepare_temp_audio_input(source.clone(), false, None, None, true)
                 .await
-                .expect("ffmpeg converts the file to 16 kHz mono WAV");
+                .expect("the file converts to 16 kHz mono WAV");
             assert!(is_ready_local_wav(converted.path()));
             assert_ne!(converted.path(), source.as_path());
             converted.path().to_path_buf()

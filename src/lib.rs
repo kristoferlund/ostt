@@ -16,6 +16,7 @@
 
 pub mod app;
 pub(crate) mod app_dirs;
+pub(crate) mod audio;
 pub mod clipboard;
 pub mod commands;
 pub mod config;

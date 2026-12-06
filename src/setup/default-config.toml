@@ -13,16 +13,17 @@
 # To see available devices, run: ostt list-devices
 device = "default"
 
-# Output audio format (uses ffmpeg for conversion)
-# Format: "codec [ffmpeg_options]"
-# All audio is saved mono with ffmpeg handling resampling/compression
+# Output audio format for recordings sent to cloud models
+# Format: "codec [options]", in ffmpeg's syntax. Audio is always saved mono.
 #
-# Recommended formats:
-#   "mp3 -ab 16k -ar 12000" - MP3 16kbps 12kHz (Whisper API optimal, ~1.8 MB/hour)
-#   "libopus -ab 32k -ar 16000" - OGG Opus 32kbps 16kHz (~3.6 MB/hour)
-#   "aac -ab 32k -ar 16000" - AAC 32kbps 16kHz (~3.6 MB/hour)
-#   "flac -ar 16000" - FLAC 16kHz lossless (~20 MB/hour)
-#   "pcm_s16le" - WAV PCM original rate (largest, no compression)
+# OSTT encodes these itself, no ffmpeg needed:
+#   "libopus -b:a 24k -ar 16000" - Ogg Opus 24 kbit/s 16 kHz (default, ~11 MB/hour)
+#   "flac -ar 16000" - FLAC 16 kHz lossless (~60 MB/hour)
+#   "pcm_s16le -ar 16000" - WAV 16 kHz (~115 MB/hour)
+# Options OSTT reads: -ar (sample rate), -b:a or -ab (Opus bitrate), -ac 1.
 #
-# Add more formats as needed - ffmpeg handles the rest!
-output_format = "mp3 -ab 16k -ar 12000"
+# Any other ffmpeg codec or option needs ffmpeg installed, for example:
+#   "mp3 -ab 16k -ar 12000" - MP3 16 kbit/s 12 kHz (~7 MB/hour)
+#   "aac -ab 32k -ar 16000" - AAC 32 kbit/s 16 kHz (~14 MB/hour)
+# Without ffmpeg, OSTT saves Ogg Opus instead and logs a warning.
+output_format = "libopus -b:a 24k -ar 16000"
