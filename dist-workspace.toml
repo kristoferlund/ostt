@@ -31,11 +31,9 @@ x86_64-apple-darwin = "macos-15-intel"
 
 # System dependencies for Homebrew
 [dist.dependencies.homebrew]
-ffmpeg = "*"
 openssl = "*"
 
 # Linux-specific dependencies
 [dist.dependencies.apt]
-ffmpeg = "*"
 libssl-dev = "*"
 libasound2-dev = "*"
