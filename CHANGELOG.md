@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OSTT's full-screen views (`ostt model`, recording, history and the others) look right in macOS Terminal.app before macOS 26 and other terminals without 24-bit color. They drew dimmed text and stray green backgrounds there; they now use the nearest of the 256 or 16 colors the terminal has (ratcn 0.1.1). Set `COLORTERM=truecolor` to force 24-bit color.
 - Piping ostt into a command that stops reading early, such as `ostt daemon status | head -1`, no longer ends with a "failed printing to stdout: Broken pipe" panic. ostt now exits quietly with status 0.
 - When the OSTT data directory is nested so deeply that the daemon's socket path is too long for a Unix socket (about 104 bytes on macOS, 108 on Linux), `ostt daemon start` now says so and names the path, instead of failing with "path must be shorter than SUN_LEN" or timing out. The daemon also checks this before it loads the model.
 

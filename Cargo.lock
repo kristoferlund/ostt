@@ -1865,13 +1865,14 @@ dependencies = [
 
 [[package]]
 name = "ratcn"
-version = "0.0.6"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0eadf9136e51f0fde70de87047b161cfb17ae2e20752bfc9163e1e9d442955c"
+checksum = "1a61caebfd554a6a95ca194bfb71145b36b67136a02a893a14e364b6419ef41c"
 dependencies = [
  "ratatui",
  "ratatui-termina",
  "ratatui-textarea",
+ "rustix",
  "termina",
  "unicode-segmentation",
  "unicode-width",
