@@ -1,0 +1,19 @@
+# cargo audit settings, also used by the audit job in .github/workflows/ci.yml.
+[advisories]
+# heapless 0.8.0 comes in only through flacenc 0.5.1 (FLAC recording), which
+# requires heapless 0.8 and uses only heapless::Vec<i32 | f64, N>. These
+# advisories affect other heapless types (BinaryHeap, Spsc, IndexMap,
+# SortedLinkedList, Deque, the pool stack) or element types whose Drop can
+# panic, which i32 and f64 do not have. Drop these once flacenc moves to
+# heapless >= 0.9.4.
+ignore = [
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]
