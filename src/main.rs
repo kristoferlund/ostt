@@ -7,13 +7,8 @@ async fn main() -> ExitCode {
     match ostt::run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // As Rust prints an error returned from main, with its causes.
-            eprintln!("Error: {err:?}");
-            if err.is::<ostt::process::ProcessingFailed>() {
-                ExitCode::from(ostt::process::PROCESSING_FAILED_EXIT)
-            } else {
-                ExitCode::FAILURE
-            }
+            ostt::error::print_error(&err);
+            ostt::error::exit_code(&err)
         }
     }
 }

@@ -13,11 +13,12 @@ pub async fn handle_model_list(
 ) -> anyhow::Result<()> {
     if let Some(provider_id) = provider.as_deref() {
         if TranscriptionProvider::from_id(provider_id).is_none() {
-            anyhow::bail!(
+            return Err(crate::error::InvalidArguments::new(format!(
                 "Unknown provider '{}'. Supported providers: {}.",
                 provider_id,
                 TranscriptionProvider::supported_ids().join(", ")
-            );
+            ))
+            .into());
         }
     }
 
@@ -142,7 +143,10 @@ pub async fn handle_model_list(
 
 pub fn handle_model_current(json: bool) -> anyhow::Result<()> {
     let Some(selected) = crate::config::get_selected_model_entry()? else {
-        anyhow::bail!("No model selected. Run 'ostt model' to choose one.");
+        return Err(crate::error::NoModelSelected(
+            "No model selected. Run 'ostt model' to choose one.".to_string(),
+        )
+        .into());
     };
     let full = format!("{}/{}", selected.provider_id, selected.model_id);
     if json {
@@ -166,12 +170,35 @@ pub fn handle_model_params(model: Option<String>, json: bool) -> anyhow::Result<
     let selected = match model {
         Some(model) => crate::config::parse_provider_model(&model)?,
         None => crate::config::get_selected_model_entry()?.ok_or_else(|| {
-            anyhow::anyhow!("No model selected. Pass PROVIDER/MODEL or run 'ostt model' first.")
+            crate::error::NoModelSelected(
+                "No model selected. Pass PROVIDER/MODEL or run 'ostt model' first.".to_string(),
+            )
         })?,
     };
+    crate::config::file::validate_model_id(&selected.provider_id, &selected.model_id)?;
+    if matches!(selected.provider_id.as_str(), "command" | "http") {
+        let config =
+            crate::config::OsttConfig::load().map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        if config
+            .provider_configs
+            .get(&selected.provider_id)
+            .and_then(|provider| provider.models.get(&selected.model_id))
+            .is_none()
+        {
+            return Err(crate::error::ModelNotFound(format!(
+                "Unknown external profile: {}/{}",
+                selected.provider_id, selected.model_id
+            ))
+            .into());
+        }
+    }
     let full_model_id = format!("{}/{}", selected.provider_id, selected.model_id);
     let schema = transcription::api::option_schema(&selected.provider_id, &selected.model_id)
-        .ok_or_else(|| anyhow::anyhow!("No params are supported for {full_model_id}."))?;
+        .ok_or_else(|| {
+            crate::error::InvalidArguments::new(format!(
+                "No params are supported for {full_model_id}."
+            ))
+        })?;
 
     if json {
         let options: Vec<_> = schema
@@ -256,11 +283,11 @@ pub async fn handle_model_select(model: String) -> anyhow::Result<()> {
             .and_then(|provider| provider.models.get(&selected.model_id))
             .is_none()
         {
-            anyhow::bail!(
+            return Err(crate::error::ModelNotFound(format!(
                 "Unknown external profile: {}/{}",
-                selected.provider_id,
-                selected.model_id
-            );
+                selected.provider_id, selected.model_id
+            ))
+            .into());
         }
         crate::config::save_selected_model(&selected.provider_id, &selected.model_id)?;
         println!(
@@ -271,10 +298,11 @@ pub async fn handle_model_select(model: String) -> anyhow::Result<()> {
     }
 
     if crate::config::get_api_key(&selected.provider_id)?.is_none() {
-        anyhow::bail!(
+        return Err(crate::error::MissingApiKey(format!(
             "No credential found for provider '{}'. Run 'ostt auth login' first.",
             selected.provider_id
-        );
+        ))
+        .into());
     }
 
     crate::config::save_selected_model(&selected.provider_id, &selected.model_id)?;
@@ -394,7 +422,10 @@ async fn find_local_model_entry(
     registry
         .into_iter()
         .find(|entry| requested.matches(entry))
-        .ok_or_else(|| anyhow::anyhow!("Unknown local model: {}", requested.label()))
+        .ok_or_else(|| {
+            crate::error::ModelNotFound(format!("Unknown local model: {}", requested.label()))
+                .into()
+        })
 }
 
 fn print_download_progress(downloaded_bytes: u64, total_bytes: u64, speed_mbps: f64) {

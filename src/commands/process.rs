@@ -79,9 +79,9 @@ pub async fn handle_process(
             .process
             .get_action(id)
             .ok_or_else(|| {
-                anyhow::anyhow!(
+                crate::error::InvalidArguments::new(format!(
                     "Unknown action '{id}'. Use 'ostt process list' to see available actions."
-                )
+                ))
             })?
             .clone();
         (a, false)
