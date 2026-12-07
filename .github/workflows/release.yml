@@ -42,6 +42,11 @@ permissions:
 # Pushes to main build without publishing, to save the build cache that pull
 # requests restore. GitHub only shares caches from the default branch, so
 # caches saved by one pull request are invisible to the next.
+#
+# The CUDA builds take an hour or more, so pull requests and pushes to main run
+# them only when a change can affect the native build (see the plan job). The
+# scheduled runs build them on main twice a week, which also keeps their caches
+# from expiring, and "Run workflow" builds them on request.
 on:
   pull_request:
   push:
@@ -49,11 +54,15 @@ on:
       - main
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
+  schedule:
+    - cron: '0 5 * * 1,4'
+  workflow_dispatch:
 
 # A new push to a pull request or main supersedes its running checks; release
-# (tag) runs each get their own group and are never cancelled.
+# (tag) runs each get their own group and are never cancelled. Scheduled runs
+# have their own group, so a push to main does not cancel them.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'schedule' && 'schedule') || github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
@@ -65,6 +74,7 @@ jobs:
       tag: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
       tag-flag: ${{ github.ref_type == 'tag' && format('--tag={0}', github.ref_name) || '' }}
       publishing: ${{ github.ref_type == 'tag' }}
+      cuda: ${{ steps.cuda.outputs.build }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -105,6 +115,44 @@ jobs:
         with:
           name: artifacts-plan-dist-manifest
           path: plan-dist-manifest.json
+      # The CUDA builds compile ggml's GPU kernels for about nine GPU
+      # generations, which takes an hour or more. Pull requests and pushes to
+      # main skip them unless they change what goes into the native build: the
+      # transcribe.cpp version or the GPU features, build.rs, .cargo/, the Rust
+      # toolchain or this workflow. Releases, scheduled runs and manual runs
+      # always build them.
+      - id: cuda
+        name: Decide whether to build CUDA
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          decide() { echo "build=$1" >> "$GITHUB_OUTPUT"; echo "CUDA builds: $1 ($2)"; }
+          native_versions() {
+            git show "$1:Cargo.lock" | grep -A1 -E '^name = "(transcribe-cpp|transcribe-cpp-sys|cmake|cc)"$'
+          }
+          if [ "$REF_TYPE" = tag ]; then decide true "release"; exit 0; fi
+          case "$EVENT" in
+            pull_request|push) ;;
+            *) decide true "$EVENT run"; exit 0 ;;
+          esac
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ] ||
+             ! git fetch -q --depth=1 origin "$BASE"; then
+            decide true "no earlier commit to compare with"; exit 0
+          fi
+          changed="$(git diff --name-only "$BASE" HEAD)"
+          echo "$changed"
+          if echo "$changed" | grep -qxE 'build\.rs|\.cargo/.*|rust-toolchain\.toml|\.github/workflows/release\.yml'; then
+            decide true "native build files changed"; exit 0
+          fi
+          if git diff "$BASE" HEAD -- Cargo.toml | grep -qE '^[-+].*(transcribe-cpp|cuda)'; then
+            decide true "transcribe.cpp dependency or GPU features changed in Cargo.toml"; exit 0
+          fi
+          if [ "$(native_versions "$BASE")" != "$(native_versions HEAD)" ]; then
+            decide true "transcribe.cpp or its build tools changed in Cargo.lock"; exit 0
+          fi
+          decide false "no change to the native build"
 
   # Build and packages all the platform-specific things
   build-local-artifacts:
@@ -323,7 +371,7 @@ jobs:
     name: build-linux-cuda (x86_64, CUDA ${{ matrix.cuda_major }})
     needs:
       - plan
-    if: ${{ needs.plan.outputs.publishing == 'true' || github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+    if: ${{ needs.plan.outputs.publishing == 'true' || ((github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && needs.plan.outputs.cuda == 'true') }}
     runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
@@ -377,6 +425,24 @@ jobs:
         with:
           key: ${{ matrix.variant }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Caches ggml's compiled C++ and CUDA objects by content, so a rebuild of
+      # transcribe-cpp-sys at the same version (after an update to the cc or
+      # cmake crates, a change to its build flags, or an expired cargo cache)
+      # recompiles only what changed. CMake reads the launchers from the
+      # environment. Same rules as the cargo cache above.
+      - name: Set up ccache
+        if: ${{ github.ref_type != 'tag' }}
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: cuda-${{ matrix.variant }}
+          max-size: 2G
+          save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compile native code through ccache
+        if: ${{ github.ref_type != 'tag' }}
+        run: |
+          for lang in C CXX CUDA; do
+            echo "CMAKE_${lang}_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          done
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libssl-dev
       - name: Install CUDA toolkit
