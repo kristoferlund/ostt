@@ -77,11 +77,18 @@ exercise the workflows affected by your change. ffmpeg is optional: OSTT uses
 it only for audio formats it does not read itself, such as AMR and WMA, and for
 recording formats it does not encode itself, such as MP3.
 
-For code changes, run from the repository root:
+For code changes, run the checks Linux CI runs (formatting, Clippy and the
+tests) from the repository root:
 
-    cargo fmt --check
-    cargo test --locked
-    cargo clippy --locked --all-targets -- -D warnings
+    scripts/check.sh
+
+To run them before every push, enable the repository's Git hooks once:
+
+    git config core.hooksPath .githooks
+
+Skip the hook for one push with `git push --no-verify`. Also check that the
+release build still compiles:
+
     cargo build --profile dist --locked
 
 Test affected optional backends separately using the relevant feature:

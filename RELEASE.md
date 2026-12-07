@@ -73,13 +73,27 @@ git push
 Run release verification in `../ostt`:
 
 ```bash
-cargo fmt --check
-cargo test
-cargo clippy -- -D warnings
+scripts/check.sh
 cargo build --profile dist --locked
 ```
 
 Do not continue if any command fails.
+
+Pull requests build CUDA only when they touch the native build, so check that
+the latest full Release run on main (scheduled twice a week, or started by
+hand) built CUDA successfully:
+
+```bash
+gh run list --workflow Release --branch main --event schedule --limit 1
+gh run list --workflow Release --branch main --event workflow_dispatch --limit 1
+```
+
+If neither passed since the last change that could affect CUDA, start one and
+wait for it:
+
+```bash
+gh workflow run Release --ref main
+```
 
 ## 4. Commit And Tag Main Release
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs scripts/check.sh before a push, so a formatting, Clippy or test failure
+# shows up here instead of in CI. Enable with:
+#     git config core.hooksPath .githooks
+# Skip once with: git push --no-verify
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
