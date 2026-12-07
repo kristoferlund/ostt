@@ -41,6 +41,17 @@ clap_complete = "4.5"
 cpal = "0.16.0"
 hound = "3.5.1"
 rustfft = "6.2.0"
+# Built-in audio decoding, resampling and encoding, so OSTT needs no ffmpeg
+# for common formats. libopus is compiled in (BSD); the rest is pure Rust.
+symphonia = { version = "0.6.1", default-features = false, features = [
+  "aac", "adpcm", "alac", "flac", "mpa", "pcm", "vorbis",
+  "aiff", "caf", "isomp4", "mkv", "ogg", "wav",
+  "all-meta", "opt-simd",
+] }
+rubato = "5.1.0"
+opus = "0.4.0"
+ogg = "0.9.2"
+flacenc = "0.5.1"
 
 # Async runtime
 tokio = { version = "1.48.0", features = ["full"] }
@@ -109,8 +120,10 @@ ostt (Open Speech-to-Text) is an interactive terminal-based audio recording \
 and speech-to-text transcription tool. Record via microphone with real-time \
 waveform visualization and transcribe using your choice of AI provider.\
 """
-depends = "$auto, ffmpeg"
+depends = "$auto"
 recommends = "wl-clipboard | xclip"
+# Only for audio formats OSTT does not read itself, such as AMR and WMA.
+suggests = "ffmpeg"
 conflicts = "ostt-cuda, ostt-cuda13, ostt-vulkan"
 replaces = "ostt-cuda, ostt-cuda13, ostt-vulkan"
 section = "sound"
@@ -151,8 +164,9 @@ assets = [
 # GLIBC 2.39 and libvulkan1 as hard dependencies.
 [package.metadata.deb.variants.cuda]
 name = "ostt-cuda"
-depends = "libc6 (>= 2.35), libgcc-s1 (>= 3.0), libstdc++6 (>= 12), libasound2t64 (>= 1.0.29) | libasound2 (>= 1.0.29), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0), ffmpeg"
+depends = "libc6 (>= 2.35), libgcc-s1 (>= 3.0), libstdc++6 (>= 12), libasound2t64 (>= 1.0.29) | libasound2 (>= 1.0.29), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0)"
 recommends = "wl-clipboard | xclip"
+suggests = "ffmpeg"
 conflicts = "ostt, ostt-cuda13, ostt-vulkan"
 replaces = "ostt, ostt-cuda13, ostt-vulkan"
 provides = "ostt"
@@ -167,8 +181,9 @@ assets = [
 
 [package.metadata.deb.variants.cuda13]
 name = "ostt-cuda13"
-depends = "libc6 (>= 2.35), libgcc-s1 (>= 3.0), libstdc++6 (>= 12), libasound2t64 (>= 1.0.29) | libasound2 (>= 1.0.29), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0), ffmpeg"
+depends = "libc6 (>= 2.35), libgcc-s1 (>= 3.0), libstdc++6 (>= 12), libasound2t64 (>= 1.0.29) | libasound2 (>= 1.0.29), libssl3t64 (>= 3.0.0) | libssl3 (>= 3.0.0)"
 recommends = "wl-clipboard | xclip"
+suggests = "ffmpeg"
 conflicts = "ostt, ostt-cuda, ostt-vulkan"
 replaces = "ostt, ostt-cuda, ostt-vulkan"
 provides = "ostt"
@@ -183,8 +198,10 @@ assets = [
 
 [package.metadata.deb.variants.vulkan]
 name = "ostt-vulkan"
-depends = "$auto, ffmpeg"
+depends = "$auto"
 recommends = "wl-clipboard | xclip"
+# Only for audio formats OSTT does not read itself, such as AMR and WMA.
+suggests = "ffmpeg"
 conflicts = "ostt, ostt-cuda, ostt-cuda13"
 replaces = "ostt, ostt-cuda, ostt-cuda13"
 provides = "ostt"
@@ -211,11 +228,12 @@ source = "target/dist/ostt"
 dest = "/usr/bin/ostt"
 mode = "0755"
 
-[package.metadata.generate-rpm.requires]
-ffmpeg = "*"
-
 [package.metadata.generate-rpm.recommends]
 wl-clipboard = "*"
+
+# Only for audio formats OSTT does not read itself, such as AMR and WMA.
+[package.metadata.generate-rpm.suggests]
+ffmpeg = "*"
 
 [[package.metadata.generate-rpm.assets]]
 source = "README.md"

@@ -70,10 +70,12 @@ For a baseline Linux build on Debian/Ubuntu, install:
 
 On macOS, install:
 
-    brew install cmake pkg-config openssl@3 ffmpeg
+    brew install cmake pkg-config openssl@3
 
-Runtime dependencies such as ffmpeg and clipboard utilities may also be needed
-to exercise the workflows affected by your change.
+Runtime dependencies such as clipboard utilities may also be needed to
+exercise the workflows affected by your change. ffmpeg is optional: OSTT uses
+it only for audio formats it does not read itself, such as AMR and WMA, and for
+recording formats it does not encode itself, such as MP3.
 
 For code changes, run from the repository root:
 

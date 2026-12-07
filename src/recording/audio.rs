@@ -1,9 +1,11 @@
-//! Audio recording and format conversion module.
+//! Audio recording and saving.
 //!
 //! This module handles audio input device management, PCM sample capture, and
-//! format conversion using ffmpeg. Audio is captured from the system's default
-//! input device, converted to mono, and saved in the requested format.
+//! saving the recording. Audio is captured from the system's default input
+//! device, converted to mono, and saved in the requested format: by OSTT's own
+//! encoders, or by ffmpeg for formats only ffmpeg makes.
 
+use crate::audio::output_format::EncodePlan;
 use crate::config::OsttConfig;
 
 use super::ffmpeg::find_ffmpeg;
@@ -26,7 +28,7 @@ use std::os::unix::io::AsRawFd;
 /// Features:
 /// - Captures from a specified input device or system default at its native sample rate
 /// - Converts multi-channel audio to mono by averaging channels
-/// - Saves audio via ffmpeg for format flexibility
+/// - Saves WAV, FLAC or Ogg Opus itself, and other formats via ffmpeg
 /// - Automatic cleanup of temporary files
 /// - Pause and resume support
 pub struct AudioRecorder {
@@ -203,18 +205,22 @@ impl AudioRecorder {
 
     /// Stops recording and saves audio to the specified output file.
     ///
-    /// The audio is first saved as a temporary WAV file, then converted to the
-    /// requested format using ffmpeg. The temporary file is cleaned up after conversion.
+    /// A native format is encoded directly. For an ffmpeg format the audio is
+    /// first saved as a temporary WAV file, then converted with ffmpeg. Either
+    /// way the recording appears only once encoding succeeds.
     ///
     /// # Arguments
     /// * `output_path` - Path where the final encoded audio will be saved
-    /// * `format` - ffmpeg codec and options, e.g., "mp3 -ab 16k -ar 12000"
+    /// * `plan` - How to encode it, from [`EncodePlan::resolve`]
     ///
     /// # Errors
-    /// - If no samples were recorded
-    /// - If temporary WAV creation fails
-    /// - If ffmpeg conversion fails
-    pub fn stop_recording(&mut self, output_path: Option<PathBuf>, format: &str) -> Result<()> {
+    /// - If a temporary file cannot be created
+    /// - If encoding fails
+    pub(crate) fn stop_recording(
+        &mut self,
+        output_path: Option<PathBuf>,
+        plan: &EncodePlan,
+    ) -> Result<()> {
         // Stop the audio stream
         self.stream = None;
 
@@ -240,27 +246,39 @@ impl AudioRecorder {
             self.sample_rate
         );
 
-        // Save and convert to desired format
+        // Save in the requested format
         if let Some(output_file) = output_path {
-            // Next to the recording, in the private recordings directory, as
-            // a new file only this user can read; removed when dropped.
-            let temp_wav = tempfile::Builder::new()
-                .prefix(".ostt-")
-                .suffix(".wav")
-                .tempfile_in(output_file.parent().unwrap_or(Path::new(".")))
-                .context("failed to create the temporary recording")?
-                .into_temp_path();
+            match plan {
+                EncodePlan::Native(format) => {
+                    let temp_output = encoding_temp_file(&output_file)?;
+                    crate::audio::encode_native(&temp_output, &samples, self.sample_rate, format)
+                        .context("audio encoding failed")?;
+                    temp_output
+                        .persist(&output_file)
+                        .map_err(|err| anyhow!("Failed to persist encoded audio: {}", err.error))?;
+                }
+                EncodePlan::Ffmpeg(format) => {
+                    // Next to the recording, in the private recordings directory, as
+                    // a new file only this user can read; removed when dropped.
+                    let temp_wav = tempfile::Builder::new()
+                        .prefix(".ostt-")
+                        .suffix(".wav")
+                        .tempfile_in(output_file.parent().unwrap_or(Path::new(".")))
+                        .context("failed to create the temporary recording")?
+                        .into_temp_path();
 
-            self.save_wav(&samples, &temp_wav)?;
-            self.convert_with_ffmpeg(&temp_wav, &output_file, format)?;
+                    self.save_wav(&samples, &temp_wav)?;
+                    self.convert_with_ffmpeg(&temp_wav, &output_file, format)?;
+                }
+            }
 
             // Log final file info
             let file_size = std::fs::metadata(&output_file)?.len();
             tracing::debug!(
-                "Audio saved: {} ({} bytes, format: {})",
+                "Audio saved: {} ({} bytes, format: {:?})",
                 output_file.display(),
                 file_size,
-                format
+                plan
             );
         }
 
@@ -353,19 +371,7 @@ impl AudioRecorder {
         // Find ffmpeg binary before building the conversion command.
         let ffmpeg_path = find_ffmpeg()?;
 
-        // Encode to a sibling temp file with the same extension so ffmpeg picks
-        // the right muxer, and only move it into place on success so a failed
-        // run never leaves a corrupt recording in history.
-        let ext = output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("tmp");
-        let temp_output = tempfile::Builder::new()
-            .prefix(".ostt-enc-")
-            .suffix(&format!(".{ext}"))
-            .tempfile_in(output_path.parent().unwrap_or(Path::new(".")))
-            .context("failed to create temporary encoded output file")?
-            .into_temp_path();
+        let temp_output = encoding_temp_file(output_path)?;
 
         // Build ffmpeg command; pass -nostdin and null stdin so raw-mode TUI
         // keypresses cannot abort or hang encoding.
@@ -621,6 +627,23 @@ where
     F: FnOnce() -> Result<T>,
 {
     f()
+}
+
+/// A temporary file next to `output_path`, with the same extension so
+/// ffmpeg picks the right muxer. The recording is moved into place only once
+/// encoding succeeds, so a failed run never leaves a corrupt recording in
+/// history.
+fn encoding_temp_file(output_path: &Path) -> Result<tempfile::TempPath> {
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("tmp");
+    Ok(tempfile::Builder::new()
+        .prefix(".ostt-enc-")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(output_path.parent().unwrap_or(Path::new(".")))
+        .context("failed to create temporary encoded output file")?
+        .into_temp_path())
 }
 
 #[cfg(test)]

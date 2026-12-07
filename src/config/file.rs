@@ -50,7 +50,8 @@ pub struct AudioConfig {
     /// speech level, default) or a fixed dBFS value (typical: -20 to -6)
     #[serde(default = "default_reference_level_db")]
     pub reference_level_db: ReferenceLevel,
-    /// Output audio format string: "codec [ffmpeg_options]" (e.g., "mp3 -ab 16k -ar 12000")
+    /// Output audio format string: "codec [ffmpeg_options]" (e.g., "libopus -b:a 24k -ar 16000").
+    /// See [`crate::audio::output_format`] for what OSTT encodes without ffmpeg.
     #[serde(default = "default_output_format")]
     pub output_format: String,
     /// Visualization type: "spectrum" (frequency-based) or "waveform" (time-based amplitude)
@@ -63,7 +64,7 @@ fn default_device() -> String {
 }
 
 fn default_output_format() -> String {
-    "mp3 -ab 16k -ar 12000".to_string()
+    crate::audio::output_format::DEFAULT_OUTPUT_FORMAT.to_string()
 }
 
 const LOCAL_TRANSCRIPTION_OUTPUT_FORMAT: &str = "pcm_s16le -ar 16000";
@@ -758,7 +759,7 @@ fn drop_deprecated_content(table: &mut toml::Table) {
     if let Some(audio) = table.get_mut("audio").and_then(toml::Value::as_table_mut) {
         if audio.remove("sample_rate").is_some() {
             tracing::warn!(
-                "Ignoring deprecated config key '[audio].sample_rate'. Use '[audio].output_format' instead, for example output_format = \"mp3 -ab 16k -ar 12000\"."
+                "Ignoring deprecated config key '[audio].sample_rate'. Use '[audio].output_format' instead, for example output_format = \"libopus -b:a 24k -ar 16000\"."
             );
         }
     }

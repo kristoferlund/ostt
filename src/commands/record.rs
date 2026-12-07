@@ -229,28 +229,14 @@ struct LocalModelUnavailable {
     source: anyhow::Error,
 }
 
+/// Checks what can fail before recording starts, so a doomed recording is
+/// never made. Recording itself needs no ffmpeg: OSTT saves a format it
+/// encodes itself when ffmpeg is missing.
 fn run_record_preflight(
     config: &OsttConfig,
     model_override: Option<SelectedModel>,
     param_overrides: &[String],
 ) -> anyhow::Result<()> {
-    run_record_preflight_with_ffmpeg_check(
-        config,
-        model_override,
-        param_overrides,
-        crate::recording::ffmpeg::find_ffmpeg,
-    )
-}
-
-fn run_record_preflight_with_ffmpeg_check<F>(
-    config: &OsttConfig,
-    model_override: Option<SelectedModel>,
-    param_overrides: &[String],
-    find_ffmpeg: F,
-) -> anyhow::Result<()>
-where
-    F: FnOnce() -> anyhow::Result<std::path::PathBuf>,
-{
     let preflight_context =
         crate::transcription::build_preflight_context(config, model_override, param_overrides)?;
     if crate::transcription::TranscriptionProvider::is_local_id(
@@ -265,13 +251,6 @@ where
             source: err.into(),
         })?;
     }
-
-    let output_format =
-        resolve_recording_output_format(config, Some(&preflight_context.selected_model));
-    find_ffmpeg().map_err(|err| {
-        anyhow::anyhow!("ffmpeg is required to save recordings as '{output_format}': {err}")
-    })?;
-
     Ok(())
 }
 
@@ -833,10 +812,6 @@ mod tests {
         }
     }
 
-    fn ffmpeg_ok() -> anyhow::Result<PathBuf> {
-        Ok(PathBuf::from("/usr/bin/ffmpeg"))
-    }
-
     fn command_config() -> OsttConfig {
         let mut config = OsttConfig::default();
         config.transcription.provider = Some("command".to_string());
@@ -974,11 +949,10 @@ mod tests {
     }
 
     #[test]
-    fn record_preflight_reports_no_selected_model_before_ffmpeg_check() {
+    fn record_preflight_reports_no_selected_model() {
         let config = OsttConfig::default();
 
-        let err =
-            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        let err = run_record_preflight(&config, None, &[]).unwrap_err();
         assert_eq!(
             crate::error::classify(&err),
             crate::error::ErrorKind::NoModelSelected
@@ -1000,8 +974,7 @@ mod tests {
         config.transcription.provider = Some("openai".to_string());
         config.transcription.model = Some("gpt-4o-transcribe".to_string());
 
-        let err =
-            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        let err = run_record_preflight(&config, None, &[]).unwrap_err();
         assert_eq!(
             crate::error::classify(&err),
             crate::error::ErrorKind::MissingApiKey
@@ -1040,18 +1013,18 @@ mod tests {
             "#;
 
         let config: OsttConfig = toml::from_str(split_config).unwrap();
-        run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok)
+        run_record_preflight(&config, None, &[])
             .expect("provider language_code should cover the model's secondary codes");
 
         let without_primary = split_config.replace("language_code = \"en\"", "");
         let config: OsttConfig = toml::from_str(&without_primary).unwrap();
-        let err = run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok)
+        let err = run_record_preflight(&config, None, &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("secondary_language_codes requires language_code"));
 
         let per_run = ["language_code=en".to_string()];
-        run_record_preflight_with_ffmpeg_check(&config, None, &per_run, ffmpeg_ok)
+        run_record_preflight(&config, None, &per_run)
             .expect("--param language_code should cover the model's secondary codes");
     }
 
@@ -1065,8 +1038,7 @@ mod tests {
         config.transcription.provider = Some("whisper".to_string());
         config.transcription.model = Some("missing-local-model".to_string());
 
-        let err =
-            run_record_preflight_with_ffmpeg_check(&config, None, &[], ffmpeg_ok).unwrap_err();
+        let err = run_record_preflight(&config, None, &[]).unwrap_err();
         assert_eq!(
             crate::error::classify(&err),
             crate::error::ErrorKind::ModelNotDownloaded
@@ -1080,26 +1052,12 @@ mod tests {
     #[test]
     fn record_preflight_does_not_probe_custom_provider_runtime_targets() {
         let command_config = command_config();
-        run_record_preflight_with_ffmpeg_check(&command_config, None, &[], ffmpeg_ok)
+        run_record_preflight(&command_config, None, &[])
             .expect("command provider should not probe executable availability");
 
         let http_config = http_config();
-        run_record_preflight_with_ffmpeg_check(&http_config, None, &[], ffmpeg_ok)
+        run_record_preflight(&http_config, None, &[])
             .expect("http provider should not probe endpoint reachability");
-    }
-
-    #[test]
-    fn record_preflight_reports_missing_ffmpeg() {
-        let config = command_config();
-
-        let err = run_record_preflight_with_ffmpeg_check(&config, None, &[], || {
-            Err(anyhow::anyhow!("ffmpeg not found. Please install ffmpeg."))
-        })
-        .unwrap_err()
-        .to_string();
-
-        assert!(err.contains("ffmpeg is required to save recordings as"));
-        assert!(err.contains("ffmpeg not found"));
     }
 
     #[test]
