@@ -892,7 +892,7 @@ fn validate_custom_model_id(entry: &RegistryEntry) -> anyhow::Result<()> {
 fn validate_model_provider(entry: &RegistryEntry) -> anyhow::Result<()> {
     if !crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
         anyhow::bail!(
-            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet, moonshine, voxtral.",
+            "local model '{}' uses unsupported provider_id '{}'. Supported local providers: whisper, parakeet, moonshine, voxtral, cohere.",
             entry.id,
             entry.provider_id
         );

@@ -17,7 +17,7 @@ pub(super) fn dialog(state: &State, area_width: u16) -> Option<Dialog<State, Msg
         Mode::Browse | Mode::Info { .. } => return None,
         Mode::CustomUrl => form_dialog(
             "Download Custom Local Model 1/3",
-            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, and Voxtral (.gguf, ggml-*.bin).",
+            "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, Voxtral, and Cohere Transcribe 2 (.gguf, ggml-*.bin).",
             vec![(
                 "",
                 Input::new()
