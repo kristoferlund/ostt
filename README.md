@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Open source voice-to-text for Linux and macOS</strong>
+  <strong>Local, open source speech-to-text for the terminal on Linux and macOS</strong>
 </p>
 
 <p align="center">
@@ -13,53 +13,28 @@
 </p>
 
 <p align="center">
-  <a href="#features">Features</a> •
   <a href="#install">Install</a> •
   <a href="#quick-start">Quick Start</a> •
-  <a href="#processing">Processing</a> •
+  <a href="#local-models">Local Models</a> •
+  <a href="#streaming">Streaming</a> •
+  <a href="#commands">Commands</a> •
   <a href="https://ostt.ai">Docs</a>
 </p>
 
 ---
 
-OSTT is a terminal-native speech-to-text tool. Record from a hotkey, transcribe with local Parakeet, Whisper, Moonshine, and Voxtral models or your chosen cloud provider, then send the result to your clipboard, a file, stdout, an AI prompt, or any shell command. Local transcription runs offline and supports GPU acceleration through Metal on macOS and CUDA or Vulkan on Linux.
+OSTT turns speech into text on your own machine. Press a hotkey, speak, and the text lands where you need it: the app you were typing in, the clipboard, a file, stdout, or an AI prompt or shell command first.
 
-OSTT is built for people who treat the terminal as a normal place for voice input to land. It does not assume one vendor, one subscription, or one app-specific workflow: use offline local models, bring your own API key for OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs, or Mistral, and retry the same recording with another model when needed. Voice becomes text that can move through the same tools as everything else.
+Transcription runs locally by default. OSTT downloads and runs Parakeet, Whisper, Moonshine and Voxtral models through its built-in engine, with GPU acceleration through Metal on macOS and CUDA or Vulkan on Linux. No account, API key or network connection is needed once a model is downloaded. A background daemon keeps the model loaded, so dictation starts at once, and streaming models transcribe while you are still speaking.
+
+Cloud models are there when you want them. Bring your own key for OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs or Mistral, and retry any saved recording with another model, local or cloud.
 
 > [!TIP]
-> Bind `Alt+Space` to `ostt launch -c` for a global hotkey popup. Press once to start recording, press again to stop and transcribe. Use `Alt+Ctrl+Space` with `ostt launch -c -p` for a popup with an action picker.
+> Bind `Alt+Space` to `ostt launch --paste` for a global dictation hotkey. Press once to start recording, again to stop, and the text is pasted into the app you were using.
 
 <video src="https://github.com/user-attachments/assets/8df8afb8-04f6-44d7-8cf3-8e40c4816d40" controls width="600">
   Your browser does not support the video tag.
 </video>
-
-## Features
-
-- **Linux-first voice input** - Global hotkey setup for Omarchy/Hyprland, GNOME, KDE, and other Linux desktops, with macOS support too.
-- **Provider choice** - Bring your own API key and switch between OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget, ElevenLabs, Mistral, and local Parakeet, Whisper, Moonshine, and Voxtral models.
-- **Model-scoped params** - Tune supported provider/model request params persistently or per run with `--param key=value`.
-- **Local transcription models** - Download curated Parakeet, Whisper, Moonshine, and Voxtral models (including streaming models and [Klang Pianissimo for Swedish and Danish](https://ostt.ai/guide/pianissimo)), or add custom Hugging Face/direct model files for offline transcription.
-- **Terminal-native workflow** - Use stdout, clipboard, files, aliases, shell completions, logs, and pipes.
-- **Scriptable post-processing** - Transform transcripts with AI prompts or bash commands using `ostt -p` and `ostt process`.
-- **Retry without re-recording** - Save recordings locally, then re-transcribe them with a different provider or model.
-- **File transcription and replay** - Transcribe existing audio files and replay saved recordings from history.
-- **Keywords and custom vocabulary** - Improve recognition for names, technical terms, and project-specific language.
-- **Open source, no subscription** - Public code, local configuration, and no vendor lock-in beyond the providers you choose.
-
-## Documentation
-
-Full documentation is available at **https://ostt.ai**.
-
-Start here:
-
-- [Getting Started](https://ostt.ai/guide/getting-started)
-- [Installation](https://ostt.ai/guide/installation)
-- [Commands](https://ostt.ai/guide/commands)
-- [Processing Actions](https://ostt.ai/guide/processing)
-- [Configuration](https://ostt.ai/guide/configuration)
-- [Why OSTT?](https://ostt.ai/guide/why-ostt)
-- Platform setup: [macOS](https://ostt.ai/guide/platforms/macos), [Omarchy / Hyprland](https://ostt.ai/guide/platforms/hyprland) (and the [OSTT Dictation Omarchy plugin](https://github.com/kristoferlund/ostt-omarchy-dictate)), [GNOME](https://ostt.ai/guide/platforms/gnome), [KDE Plasma](https://ostt.ai/guide/platforms/kde)
-- [Providers and Models](https://ostt.ai/reference/providers)
 
 ## Install
 
@@ -67,185 +42,202 @@ Start here:
 curl -fsSL https://ostt.ai/install | bash
 ```
 
-The installer detects your platform, installs supported runtime dependencies, downloads the latest release, verifies its checksum, and installs the `ostt` CLI.
+The installer picks the right build for your machine (CPU, CUDA or Vulkan on Linux; Metal on macOS), verifies its checksum and installs the `ostt` CLI. When it finishes without an active model, it offers to download one.
 
-If you prefer platform package managers, see the docs for Homebrew, AUR, `.deb`, and `.rpm` options.
+Homebrew, AUR, `.deb` and `.rpm` packages are also available; see [Installation](https://ostt.ai/guide/installation).
 
 ## Quick Start
 
+Choose a model. The **Local** tab of `ostt model` lists curated models with their download size, languages and hardware needs:
+
 ```bash
-ostt model          # Choose a local or cloud transcription model
-ostt auth           # Save cloud provider credentials (cloud models only)
-ostt                # Record, transcribe, print to stdout
-ostt -c             # Record, transcribe, copy to clipboard
-ostt -m deepgram/nova-3 -c
-ostt -m parakeet/parakeet-ultra -c
-ostt -m whisper/turbo --param language=sv -c
-ostt launch -c      # Popup workflow for global hotkeys
+ostt model
 ```
 
-By default, press `Enter` to stop and transcribe, `Space` to pause/resume, and `Esc`, `q`, or `Ctrl+C` to cancel.
+Or from the command line:
+
+```bash
+ostt model local download parakeet-tdt-0.6b-v3
+ostt model select parakeet/parakeet-tdt-0.6b-v3
+```
+
+Keep the model loaded in memory, so every transcription starts at once:
+
+```bash
+ostt daemon start       # Until you stop it or reboot
+ostt daemon install     # Or as a login service (systemd or launchd)
+```
+
+Then record:
+
+```bash
+ostt                    # Record, transcribe, print to stdout
+ostt -c                 # Copy to the clipboard
+ostt --paste            # Paste into the focused app
+ostt -o notes.txt       # Write to a file
+ostt launch --paste     # Popup recorder, for a global hotkey
+```
+
+While recording, `Enter` stops and transcribes, `Space` pauses and resumes, and `Esc`, `q` or `Ctrl+C` cancels.
+
+## Local Models
+
+Every local model runs on OSTT's built-in [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) engine, on the CPU or the GPU. There is no Python runtime to install.
+
+| Family | Good starting point | Download | Languages |
+| --- | --- | ---: | --- |
+| **Parakeet** (NVIDIA) | `parakeet/parakeet-tdt-0.6b-v3` | 706 MiB | 25 European languages, detected automatically |
+| | `parakeet/parakeet-tdt-0.6b-v2` | 696 MiB | English |
+| | `parakeet/parakeet-tdt_ctc-110m` | 130 MiB | English, for low-power laptops |
+| **Whisper** (OpenAI) | `whisper/turbo` | 1.5 GB | Multilingual |
+| | `whisper/turbo-q5_0`, `whisper/base` | 548 / 142 MiB | Multilingual, smaller |
+| **Regional** | `parakeet/pianissimo-sv`, `parakeet/pianissimo-da` | 706 MiB | Swedish, Danish ([Klang AI](https://ostt.ai/guide/pianissimo)) |
+| | `whisper/kb-whisper-*`, `whisper/nb-whisper-*`, `whisper/fi-whisper-*` | 75 MiB to 2.9 GB | Swedish, Norwegian, Finnish |
+
+Parakeet is fast on a CPU and a good default for European languages. Whisper covers more languages and takes a `language` hint and saved [keywords](https://ostt.ai/guide/commands#keyword). `ostt model list` shows the full catalog. Press `c` in `ostt model` to add a custom model from a Hugging Face page or a direct `.gguf` or `ggml-*.bin` URL.
+
+Language and decoding settings are per model, saved in `~/.config/ostt/ostt.toml` or passed for one run:
+
+```bash
+ostt -m whisper/turbo --param language=sv -c
+ostt model params whisper/turbo         # List the params a model takes
+```
+
+See [Local Models](https://ostt.ai/guide/local-models), [Choosing a Model](https://ostt.ai/guide/choosing-a-model) and [GPU Acceleration](https://ostt.ai/guide/gpu-acceleration).
+
+## The Daemon
+
+Loading a model takes from under a second to several seconds, depending on its size. The daemon loads the active local model once and keeps it in memory. Recording, the hotkey popup, `ostt transcribe` and `ostt retry` all use it when it holds the model they need, and load the model themselves when it does not.
+
+```bash
+ostt daemon start | stop | restart | status
+ostt daemon install | uninstall     # Start at login
+```
+
+The daemon always serves the model selected in `ostt model`, and `ostt model` can start or stop it. See [Daemon Mode](https://ostt.ai/guide/daemon).
+
+## Streaming
+
+Streaming models transcribe audio as it arrives instead of after you stop. OSTT ships three families in the **Local Streaming** tab of `ostt model`:
+
+| Model | Download | Languages |
+| --- | ---: | --- |
+| `parakeet/nemotron-3.5-asr-streaming-0.6b` | 717 MiB | 28 languages |
+| `parakeet/nemotron-labs-unified-asr-0.6b` | 707 MiB | 25 European languages |
+| `parakeet/nemotron-speech-streaming-en-0.6b` | 696 MiB | English |
+| `moonshine/moonshine-streaming-tiny`, `-small`, `-medium` | 49 / 190 / 283 MiB | English |
+| `voxtral/voxtral-mini-4b-realtime-q4`, `-q8` | 2.7 / 4.5 GB | 13 languages, GPU recommended |
+
+Run them with the daemon, so a stream starts without loading the model first.
+
+The terminal recorder (`ostt`, `ostt launch`) still records first and transcribes when you stop, even with a streaming model selected. Streaming happens through `ostt transcribe - --stream`, which reads 16 kHz mono 16-bit PCM on stdin and prints the text as JSON lines while you speak. Something has to capture the microphone and feed it in:
+
+- **On Omarchy**, the [OSTT dictation plugin](https://ostt.ai/guide/plugins/omarchy) does this for you. It types the words into the focused app as they are recognized, or transcribes silently in the background and pastes the full text almost as soon as you stop.
+- **From a shell**, pipe a recorder into OSTT and press `Ctrl+C` to finish:
+
+  ```bash
+  # Linux (PipeWire)
+  pw-record --raw --rate 16000 --channels 1 --format s16 - | ostt transcribe - --stream --format jsonl
+  # macOS (sox from Homebrew)
+  sox -q -d -t raw -r 16000 -c 1 -b 16 -e signed-integer - | ostt transcribe - --stream --format jsonl
+  ```
+
+Each line is a `partial` event with the text so far, followed by one `final` event with the finished transcript. See [Streaming Transcription](https://ostt.ai/guide/streaming).
+
+## Files, Stdin and Retry
+
+```bash
+ostt transcribe meeting.m4a -o meeting.txt
+ostt transcribe - < recording.ogg
+ostt transcribe - --input-format s16le --sample-rate 16000 < audio.pcm
+ostt retry -m whisper/large-v3        # Re-transcribe the last recording with another model
+ostt retry 3 -c                       # Re-transcribe history item 3
+```
+
+OSTT reads WAV, AIFF, CAF, MP3, FLAC, Ogg Vorbis, Opus, M4A/MP4/MOV (AAC, ALAC), Matroska/WebM and ADTS AAC itself, and decodes and resamples them for local models. It needs no ffmpeg. With ffmpeg installed, it also reads formats such as AMR, WMA and Speex. `ostt retry` sends a recording as it is, so retrying a cloud-model recording (Ogg Opus) on a local model needs `ostt transcribe <file>` instead.
+
+Recordings are saved with their transcripts. `ostt history` browses them and `ostt replay` plays one back.
 
 ## Processing
 
-Processing actions transform transcriptions after recording or from history.
+Processing actions transform a transcript before it is delivered: clean it up, translate it, turn it into a commit message, or run it through any shell command. You define them in `~/.config/ostt/ostt.toml`; the examples below use an action called `clean`.
 
 ```bash
-ostt -p clean -c              # Record, transcribe, clean, copy
-ostt launch -c -p clean       # Popup hotkey workflow with processing
-ostt process                  # Process most recent history item, show picker
-ostt process clean            # Process most recent history item with clean action
-ostt process 3 clean -c       # Process history item #3 with clean action
-ostt process clean --attach screen.png  # Send an image to the AI action too
-echo "some text" | ostt process - clean  # Process text from stdin, not history
-ostt process list             # List configured actions
-ostt agent list               # List the agents AI actions can run
+ostt -p clean -c                          # Record, transcribe, clean, copy
+ostt launch --paste -p                    # Popup that asks which action to run
+ostt process clean                        # Process the latest transcript
+ostt process 3 clean -o notes.md         # Process history item 3
+ostt process clean --attach screen.png    # Send an image to the AI action too
+echo "some text" | ostt process - clean   # Process text from stdin
 ```
 
-Actions are configured in `~/.config/ostt/ostt.toml` and can run either bash commands or AI agents (Claude Code, Codex, OpenCode, Gemini CLI and others; `ostt agent list` shows them). Agents run with their tools switched off, in an empty working directory. `[process.agents.<id>]` adds an agent or replaces a built-in one; the built-in ones are in [`src/config/agents.toml`](src/config/agents.toml). See [Processing Actions](https://ostt.ai/guide/processing) for examples.
+An action runs either a bash command or an AI agent you already use: Claude Code, Codex, OpenCode, Gemini CLI, GitHub Copilot, Cursor and others (`ostt agent list` shows which are installed). Agents run with their tools switched off, in an empty working directory. If an action fails, the unprocessed transcript is delivered instead, so the words are never lost. See [Processing Actions](https://ostt.ai/guide/processing).
 
-If an action fails while recording, transcribing or retrying, the unprocessed transcription is output instead, so the words are not lost.
+## Commands
 
-### Scripting
+| Command | What it does |
+| --- | --- |
+| `ostt` / `ostt record` | Record, transcribe and deliver the text (stdout, `-c`, `--paste`, `-o`) |
+| `ostt launch` | Open the recorder in a popup terminal, for global hotkeys |
+| `ostt transcribe <FILE \| ->` | Transcribe a file or stdin; `--stream` for live transcription |
+| `ostt retry [N]` | Re-transcribe a saved recording, optionally with another model |
+| `ostt replay [N]` | Play a saved recording |
+| `ostt model` | Pick, download and manage models; `list`, `current`, `select`, `params`, `local download`, `local remove` |
+| `ostt daemon` | Keep the active local model loaded; `start`, `stop`, `restart`, `status`, `install`, `uninstall` |
+| `ostt history` | Browse transcription history |
+| `ostt process [N] [ACTION]` | Run a processing action on a transcript, or on stdin with `-` |
+| `ostt agent` | List the AI agents processing actions can run, and their models |
+| `ostt keyword` | Manage keywords that improve recognition of names and terms |
+| `ostt replace` | Manage find-and-replace rules applied to every transcript |
+| `ostt auth` | Save cloud provider API keys |
+| `ostt paste` | Paste text from stdin into the focused app |
+| `ostt config` | Open the config file; `list-devices` lists microphones |
+| `ostt logs` | Show recent log entries |
+| `ostt completions` | Generate or install shell completions |
 
-Other programs can rely on:
+Short aliases: `r` record, `t` transcribe, `l` launch, `rp` replay, `d` daemon, `h` history, `p` process, `k` keyword, `a` auth, `c` config. Run `ostt <command> --help` for options and examples, or see [Commands](https://ostt.ai/guide/commands).
 
-- **Exit status:** 0 on success; 3 when `record`, `transcribe` or `retry` output the unprocessed transcription because processing failed; 2 when the command line cannot be parsed; 1 for any other failure. `ostt launch` exits 0 once the popup is open.
-- **Errors** on stderr:
-  - Without `--format json` or `--format jsonl`: starts with `Error: ` and is followed by the causes (`Caused by:`); a command line that cannot be parsed starts with `error: ` instead.
-  - With `--format json` or `--format jsonl`: one JSON object on stderr, `{"error": {"kind": "...", "message": "...", "causes": [...]}}`, where `kind` is one of `no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `streaming_not_supported`, `daemon_busy`, `invalid_arguments`, or `other`.
-- **JSON lists** with `--format json`, an empty list when there is nothing to list. `streaming` means the model supports `ostt transcribe - --stream`, and is always `false` for cloud and external models:
-  - `ostt process list`: `id`, `name`, `description`, `images` (whether `--attach` works with the action), `prompt_in_args`, and `error` when the action's agent is unknown or not valid.
-  - `ostt agent list`: `id`, `name`, `installed`, `path`, `images`, `prompt_in_args`, `builtin`; an agent defined but not valid has `id`, `name` and `error`.
-  - `ostt model list`: `provider`, `model`, `name`, `installed`, `active`, `local`, `streaming`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id`, `recommended_hardware` (`installed`, `size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
-  - `ostt model current`: `model`, `provider`, `model_id`, `local`, `streaming`; exits non-zero when no model is selected.
-- **JSONL model download progress** with `ostt model local download <id> --format jsonl`: prints one JSON object per line on stdout (`{"event": "progress", "bytes", "total"}` throttled to at most ~10/s with `total: null` if `Content-Length` is unknown, `{"event": "verifying"}` when verifying a checksum, and `{"event": "done", "model", "path"}`) instead of the stderr progress line. Errors follow the JSON error format on stderr.
-- **JSON transcription results** with `--format json` on `ostt transcribe`, `ostt retry` and `ostt record`: prints one JSON object on stdout with `text` (delivered text), `raw_text` (after replace rules, before processing), `model`, `provider`, `model_id`, `history_id` (`null` if history could not be saved), `process` (`null` when no action ran — including empty transcripts or a cancelled action — or `{action, status, error}` where `status` is `"ok"` or `"failed"`), and `timing` (`{transcription_ms, process_ms}`). Combining `--format json` with `-c`, `--paste` or `-o` still delivers the text there and prints the JSON on stdout. When processing fails, `text` equals `raw_text`, `process.status` is `"failed"`, and ostt exits 3. Combining `--format json` with `-p` without an action exits 2. `record --format json` prints the JSON after the TUI closes, exits 0 with empty stdout when the recording or its transcription is cancelled, or the recording is too short to save, and closes without waiting for a keypress on errors (exiting 1 on setup, audio or transcription failure, or 3 on processing failure).
-- **Audio on stdin** with `ostt transcribe -`: reads encoded audio (WAV, MP3, OGG, FLAC, M4A, MP4, WebM, or any format your provider reads) into a private temporary file in OSTT's runtime directory and deletes it once transcription finishes. Pass `--input-format s16le` (with optional `--sample-rate <HZ>`, default `16000`, mono; also accepted for raw PCM files) to wrap raw signed 16-bit little-endian PCM into WAV automatically. For local models, stdin/PCM inputs that are not already 16 kHz mono 16-bit PCM WAV are converted first. Works with `-p <ACTION>`, `--format json`, `-c`, `--paste` and `-o`; combining `-` with `-p` without an action exits 2. With a local model, audio in any other format (from stdin or a file) is converted to 16 kHz mono WAV first; see [Audio formats](#audio-formats).
-- **Streaming transcription** with `ostt transcribe - --stream --format jsonl` (`--stream` requires `-` and `--format jsonl`): reads 16 kHz mono signed 16-bit little-endian (`s16le`) PCM from stdin and prints one flushed JSON object per line on stdout:
-  - `{"event": "partial", "committed": "...", "tentative": "..."}` while audio arrives. Each partial is a snapshot of the whole text so far, not a delta, and never repeats the previous one. Partials can be skipped (a reader that falls behind gets the latest) or absent altogether, and they are the model's raw text: `[text.replace]` applies to `final` only.
-  - `{"event": "final", ...}` once, with the fields of `transcribe --format json` plus `"event": "final"`. `timing.transcription_ms` is the time from the end of audio to the final text, not the length of the recording.
-  - The audio ends at EOF on stdin or, while audio is arriving, with the first Ctrl-C (SIGINT), SIGTERM or SIGHUP; ostt then still prints `final`, saves it to history and runs the action. A second signal, or a signal while the stream opens, before any audio has arrived or while the final text is being made, ends ostt at once without `final` or history. A dangling odd byte at the end is dropped. If the reader of stdout goes away, ostt exits 0 quietly.
-  - Processing actions (`-p <ACTION>`) run on the final text only. With `-c`, `--paste` or `-o` the final text is also delivered there; if that delivery fails, `final` is not printed and ostt exits 1.
-  - Uses the running local daemon when it holds the model, and loads the model in-process otherwise. Fails with error kind `streaming_not_supported` when the selected model cannot stream, and `daemon_busy` when the daemon's model is in use. A stream holds the daemon's model until it ends, and other work does not wait for it: while a stream runs, any transcription that would use the daemon (`ostt transcribe <file>`, `retry`, `record`, hotkey dictation) fails at once with `daemon_busy`. The daemon ends a stream that sends no audio for 30 seconds.
-- **`ostt paste`:** reads text from stdin and pastes into the focused app using `[output.paste]`, letting integrations check window focus before pasting.
-- **`ostt agent models <id>`:** the models an agent offers, one per line; nothing for an agent with no list, and an error when its models command fails.
+## Scripting
 
-## Common Commands
+OSTT is built to be called from other programs, which is how the desktop plugins use it.
+
+- `--format json` on `ostt`, `transcribe` and `retry` prints the transcript with its model, history ID, processing result and timing as one JSON object.
+- `--format json` on `model list`, `model current`, `process list`, `agent list`, `history list` and `keyword list` prints them as JSON. `ostt model local download <id> --format jsonl` reports download progress as JSON lines.
+- With `--format json` or `jsonl`, errors are one JSON object on stderr with a stable `kind`, such as `model_not_downloaded` or `daemon_busy`.
+- Exit status is `0` on success, `1` on failure, `2` for invalid arguments, and `3` when a processing action failed and the unprocessed transcript was delivered instead.
+
+See [JSON Output](https://ostt.ai/guide/commands#json-output) and [Exit Codes](https://ostt.ai/guide/commands#exit-codes) for the fields.
+
+## Cloud Models
+
+Cloud models are optional. Save an API key with `ostt auth` and pick a model in the **Cloud** tab of `ostt model`, or use one for a single run:
 
 ```bash
-ostt                         # Record audio, print transcription
-ostt -c                      # Record audio, copy transcription
-ostt -o notes.txt            # Record audio, write transcription to file
-ostt -m openai/whisper-1     # Override model for this run
-ostt --param language=sv -c  # Override a transcription param for this run
-ostt launch -c               # Open popup recorder
-ostt transcribe file.mp3 -m deepinfra/openai/whisper-large-v3
-ostt retry 2 -m groq/whisper-large-v3 -c
-ostt replay                  # Play most recent recording
-ostt model                   # Choose a local or cloud transcription model
-ostt model params whisper/turbo  # List supported params for a model
-ostt history                 # Browse transcription history
-ostt keyword                 # Manage transcription keywords
-ostt config                  # Open config file
-ostt config list-devices     # List audio input devices
-ostt logs                    # View recent logs
-ostt completions zsh         # Generate shell completions
-ostt completions install bash    # Install completions system-wide
-ostt --version               # Show version
-ostt --help                  # Show help
+ostt -m deepgram/nova-3 -c
+ostt transcribe interview.mp3 -m openai/gpt-transcribe --param languages=en,sv
 ```
 
-Common aliases: `r` for `record`, `t` for `transcribe`, `l` for `launch`, `p` for `process`, `d` for `daemon`, `a` for `auth`, `h` for `history`, `k` for `keyword`, `c` for `config`, and `rp` for `replay`.
+Supported providers are OpenAI, Deepgram, Groq, DeepInfra, AssemblyAI, Berget (including Klang's Swedish Pianissimo), ElevenLabs and Mistral. Recordings for cloud models are saved as Ogg Opus at 24 kbit/s; set `output_format` to change that. Command-line tools and OpenAI-compatible HTTP endpoints can be added as [external engines](https://ostt.ai/guide/external-engines). See [Cloud Models](https://ostt.ai/guide/cloud-models) and [Providers and Models](https://ostt.ai/reference/providers).
 
-## Providers
-
-OSTT is bring-your-own-API-key and supports OpenAI, Deepgram, DeepInfra, Groq, AssemblyAI, Berget, ElevenLabs, and Mistral transcription models.
-
-Run `ostt auth` to select your provider/model and save credentials securely.
-
-Run `ostt model` to switch between **Local**, **Local Streaming**, and **Cloud** models. The model screen can download curated models, activate downloaded models, start or stop the local daemon (offering to start it when you activate a streaming model), delete local model files, and add custom models from Hugging Face model pages or direct `.gguf` / `ggml-*.bin` URLs (Whisper, Parakeet, Moonshine, and Voxtral). See [Local Models](https://ostt.ai/guide/local-models) for details.
-
-Per-provider and per-model params are configured under `[provider.params]` and `[provider."model".params]`, or passed per run with `--param key=value`. See [Providers and Models](https://ostt.ai/reference/providers) and [Configuration](https://ostt.ai/guide/configuration) for supported params.
-
-For example, OpenAI's recommended file-transcription model takes plural language hints and native keywords:
-
-```sh
-ostt transcribe audio.wav -m openai/gpt-transcribe --param languages=en,fr --param keywords=OSTT,OpenCode
-ostt model params openai/gpt-transcribe
-```
-
-### Local Klang Pianissimo (Swedish and Danish)
-
-[Klang AI](https://klang.ai/)'s Pianissimo models are approximately 600M-parameter Parakeet v3 fine-tunes trained specifically for Swedish and Danish speech, with punctuation and capitalization. OSTT's curated Q8_0 GGUF files are 706 MiB each, run offline on CPU or GPU, and need no Python runtime or API key.
-
-| Language | Model ID | Klang's model page | Hugging Face | GGUF downloads |
-| --- | --- | --- | --- | --- |
-| Swedish | `parakeet/pianissimo-sv` | [Pianissimo for Swedish](https://klang.ai/pianissimo-sv/) | [Model card](https://huggingface.co/KlangAI/pianissimo-sv) | [GGUF](https://huggingface.co/KlangAI/pianissimo-sv-gguf) |
-| Danish | `parakeet/pianissimo-da` | [Pianissimo for Danish](https://klang.ai/pianissimo-da/) | [Model card](https://huggingface.co/KlangAI/pianissimo-da) | [GGUF](https://huggingface.co/KlangAI/pianissimo-da-gguf) |
-
-Klang releases both under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Use `ostt model` to download them. Their GGUF instructions require `language=sv` or `language=da`; local Parakeet language settings require OSTT 0.0.35 or newer. See [Pianissimo setup](https://ostt.ai/guide/pianissimo#set-up-local-transcription) for commands, saved settings, compatibility checks, attributed accuracy reports, and OSTT-specific limitations.
-
-### Berget Pianissimo (Swedish)
-
-Select `berget/klang/pianissimo` with `ostt model`, or transcribe a file:
-
-```bash
-ostt transcribe audio.mp3 --model berget/klang/pianissimo
-```
-
-This is [Klang's Swedish Pianissimo](https://klang.ai/pianissimo-sv/) ([KlangAI/pianissimo-sv](https://huggingface.co/KlangAI/pianissimo-sv)), served through [Berget's realtime WebSocket API](https://api.berget.ai/#tag/audio/GET/v1/realtime). It is separate from the local Swedish and Danish GGUF models above. OSTT converts the recording to 24 kHz mono PCM, sends it as one turn, and returns the final transcript.
-
-Transcription starts **after recording stops**. OSTT does not send microphone audio or display partial transcripts during recording. See the [Pianissimo overview](https://ostt.ai/lp/klang-pianissimo-svenska) and [Berget reference](https://ostt.ai/reference/providers/berget#pianissimo-params) for setup and limitations.
-
-Supported params are `language` (default `sv`) and positive `chunk_seconds` (default `3`, the server's target segment length). For example:
-
-```toml
-[berget."klang/pianissimo".params]
-language = "sv"
-chunk_seconds = 3
-```
-
-Berget's Pianissimo route does not support keyword boosting, prompts, or temperature. OSTT does not send saved keywords to it. Unsupported params in its own config section are ignored with a log warning; in `[berget.params]` or `--param` they are rejected. Keep Whisper-specific params in model-specific sections rather than `[berget.params]` when switching between these models.
-
-## Audio formats
-
-OSTT reads and writes audio itself, so it needs no ffmpeg for everyday use.
-
-- **Reading** (`ostt transcribe <file>`, `ostt transcribe -`): WAV, AIFF, CAF, MP3, MP2, FLAC, Ogg Vorbis, Opus (`.ogg`, `.opus`, WebM), M4A/MP4/MOV with AAC or ALAC, Matroska, and ADTS AAC. Cloud models receive the file as it is. Local models and Berget realtime get it decoded and resampled.
-- **Recording** (`output_format`): OSTT encodes Ogg Opus (`libopus`, the default: `libopus -b:a 24k -ar 16000`), FLAC (`flac`) and WAV (`pcm_s16le`), with the options `-ar`, `-b:a` and `-ac 1`.
-- **ffmpeg, if installed**, adds everything else: other input formats such as AMR, WMA and Speex, and other recording codecs or options such as `mp3 -ab 16k -ar 12000`. Without ffmpeg, OSTT records Ogg Opus in place of a codec it cannot encode and logs a warning.
-
-## Platform Setup
-
-Suggested default keybindings:
+## Hotkeys and Platforms
 
 | Hotkey | Command | Action |
 | --- | --- | --- |
-| `Alt+Space` | `ostt launch -c` | Popup recorder, clipboard output |
-| `Alt+Ctrl+Space` | `ostt launch -c -p` | Popup with action picker |
+| `Alt+Space` | `ostt launch --paste` | Dictate into the focused app |
+| `Alt+Ctrl+Space` | `ostt launch --paste -p` | Dictate, then choose a processing action |
 
-Platform-specific setup notes are available in the docs:
+These are suggestions; bind them in your desktop's keyboard settings.
 
-- [macOS](https://ostt.ai/guide/platforms/macos)
-- [Omarchy / Hyprland](https://ostt.ai/guide/platforms/hyprland)
-- [GNOME](https://ostt.ai/guide/platforms/gnome)
-- [KDE Plasma](https://ostt.ai/guide/platforms/kde)
+On Omarchy 4, the installer sets up `Alt+Space` dictation for you. For other desktops, see the setup guides for [macOS](https://ostt.ai/guide/platforms/macos), [Omarchy / Hyprland](https://ostt.ai/guide/platforms/hyprland), [GNOME](https://ostt.ai/guide/platforms/gnome) and [KDE Plasma](https://ostt.ai/guide/platforms/kde), and [Dictation Plugins](https://ostt.ai/guide/plugins) for the Omarchy plugin.
 
 ## Development
 
 ```bash
 git clone https://github.com/kristoferlund/ostt.git
 cd ostt
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
-```
-
-Release builds use the dist profile:
-
-```bash
-cargo build --profile dist --locked
+scripts/check.sh                       # fmt, Clippy and tests, as in CI
+git config core.hooksPath .githooks    # Run the checks before every push
+cargo build --profile dist --locked    # Release build
 ```
 
 ### Contributing
