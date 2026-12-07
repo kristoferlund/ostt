@@ -141,9 +141,14 @@ fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: Rect, state: &State) {
         let input = Input::new()
             .value(|s: &State| &s.input, Msg::Input)
             .on_submit(|| Msg::Add);
-        let form = form_dialog("New keyword", "", vec![("Keyword", input)], "Add", || {
-            Msg::Add
-        })
+        let form = form_dialog(
+            "New keyword",
+            "",
+            vec![("Keyword", input)],
+            ctx.area().width,
+            "Add",
+            || Msg::Add,
+        )
         .offset(state.form_offset)
         .on_offset_change(Msg::FormMoved)
         .on_dismiss(|| Msg::Dismiss);

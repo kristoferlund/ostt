@@ -190,10 +190,12 @@ fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: Rect, state: &State) {
                     .on_submit(|| Msg::Add),
             ),
         ];
-        let form = form_dialog("New replace", "", fields, "Add", || Msg::Add)
-            .offset(state.form_offset)
-            .on_offset_change(Msg::FormMoved)
-            .on_dismiss(|| Msg::Dismiss);
+        let form = form_dialog("New replace", "", fields, ctx.area().width, "Add", || {
+            Msg::Add
+        })
+        .offset(state.form_offset)
+        .on_offset_change(Msg::FormMoved)
+        .on_dismiss(|| Msg::Dismiss);
         ctx.modal(FORM, form, ctx.area());
     }
 }

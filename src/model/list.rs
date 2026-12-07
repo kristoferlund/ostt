@@ -4,13 +4,14 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::Paragraph;
 use ratcn::runtime::DeclareCtx;
 use ratcn::{List, ListItem};
 
 use crate::ui::components::list::list_style;
 
 use super::format_bytes;
-use super::types::{ModelEntry, State};
+use super::types::{ModelEntry, ModelTab, State};
 use super::Msg;
 
 /// Every row is keyed by its position, since list values must be unique and
@@ -18,41 +19,31 @@ use super::Msg;
 #[derive(Clone, PartialEq)]
 enum Row {
     Blank(usize),
-    Section(usize),
     Group(usize),
-    /// Index into the entries.
+    /// Index into `State::entries`.
     Model(usize),
 }
 
-/// Each entry, preceded by headers wherever its section or group changes.
+/// Entries for `tab`, preceded by group headers wherever the group changes.
 /// Only model rows are enabled, so the cursor skips the headers.
-fn rows(entries: &[ModelEntry]) -> Vec<ListItem<Row>> {
+fn rows(entries: &[ModelEntry], tab: ModelTab) -> Vec<ListItem<Row>> {
     fn header(rows: &mut Vec<ListItem<Row>>, row: fn(usize) -> Row, label: &str) {
         rows.push(ListItem::new(row(rows.len()), label).disabled(true));
     }
     let mut rows = Vec::new();
-    let mut current_section = None;
     let mut current_group = None;
-    for (index, entry) in entries.iter().enumerate() {
-        let section = section_label(entry);
+    for (index, entry) in entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| ModelTab::for_entry(entry) == tab)
+    {
         let group = group_label(entry);
-        if current_section != Some(section) {
-            if current_section.is_some() {
-                header(&mut rows, Row::Blank, "");
-            }
-            header(&mut rows, Row::Section, section);
-            header(&mut rows, Row::Blank, "");
-            current_section = Some(section);
-            current_group = None;
-        }
         if current_group != Some(group) {
             if current_group.is_some() {
                 header(&mut rows, Row::Blank, "");
             }
-            if group != section {
-                header(&mut rows, Row::Group, group);
-                header(&mut rows, Row::Blank, "");
-            }
+            header(&mut rows, Row::Group, group);
+            header(&mut rows, Row::Blank, "");
             current_group = Some(group);
         }
         rows.push(ListItem::new(Row::Model(index), ""));
@@ -69,7 +60,28 @@ fn entry_index(row: Row) -> usize {
 
 pub(super) fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: Rect) {
     let theme = *ctx.theme;
-    let list = List::new(rows(&ctx.state().entries))
+    let tab = ctx.state().tab;
+    let items = rows(&ctx.state().entries, tab);
+    if items.is_empty() {
+        let message = match tab {
+            ModelTab::Local => {
+                "No local models available.\nPress [c] to download a custom model."
+            }
+            ModelTab::LocalStreaming => {
+                "No streaming local models available.\nPress [c] to download a custom GGUF model."
+            }
+            ModelTab::Cloud => {
+                "No cloud models configured.\nRun 'ostt auth' to connect a cloud provider, or add an [http.<name>] profile in ostt.toml."
+            }
+        };
+        ctx.paint_widget(
+            Paragraph::new(message).style(Style::default().fg(theme.muted_foreground)),
+            body,
+        );
+        return;
+    }
+
+    let list = List::new(items)
         .item_focus(
             |state: &State| state.selected.map(Row::Model),
             |row, _| Msg::Select(entry_index(row)),
@@ -81,13 +93,6 @@ pub(super) fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: Rect) {
         .style(list_style)
         .paint_item(move |state: &State, row| match row.value {
             Row::Blank(_) => Text::default(),
-            // Sections match the screen title; provider groups are a step quieter.
-            Row::Section(_) => header(
-                row.label,
-                Style::default()
-                    .fg(theme.primary_foreground)
-                    .bg(theme.primary),
-            ),
             Row::Group(_) => header(
                 row.label,
                 Style::default()
@@ -152,28 +157,27 @@ fn model_row(entry: &ModelEntry, is_selected: bool) -> Text<'static> {
     Text::from(Line::from(spans))
 }
 
-fn section_label(entry: &ModelEntry) -> &'static str {
-    if entry.group_id.as_deref() == Some("Custom models") {
-        "Custom models"
-    } else if crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
-        "Local models"
-    } else {
-        "Cloud models"
-    }
-}
-
 fn group_label(entry: &ModelEntry) -> &str {
-    entry
-        .group_id
-        .as_deref()
-        .unwrap_or_else(|| section_label(entry))
+    entry.group_id.as_deref().unwrap_or_else(|| {
+        if crate::transcription::TranscriptionProvider::is_local_id(&entry.provider_id) {
+            if entry.streaming {
+                "Local streaming"
+            } else {
+                "Local models"
+            }
+        } else if entry.provider_id == "command" || entry.provider_id == "http" {
+            "Custom models"
+        } else {
+            "Cloud models"
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn entry(provider_id: &str, id: &str, group_id: Option<&str>) -> ModelEntry {
+    fn entry(provider_id: &str, id: &str, group_id: Option<&str>, streaming: bool) -> ModelEntry {
         ModelEntry {
             id: id.to_string(),
             provider_id: provider_id.to_string(),
@@ -189,51 +193,80 @@ mod tests {
             category: None,
             sha256: None,
             group_id: group_id.map(str::to_string),
+            streaming,
         }
     }
 
-    /// Headers separate sections and provider groups, but only model rows are
-    /// enabled, so the cursor skips headers and the selection can never land
-    /// on one.
+    /// Tabs partition models into Local (incl. command/*), Local Streaming, and
+    /// Cloud (incl. http/*), and only model rows are selectable.
     #[test]
-    fn headers_separate_sections_and_groups_and_only_models_are_selectable() {
+    fn tabs_partition_entries_and_only_models_are_selectable() {
         let entries = [
-            entry("http", "custom", Some("Custom models")),
-            entry("openai", "cloud", Some("OpenAI")),
-            entry("whisper", "local", None),
+            entry("command", "my-cmd", Some("Custom models"), false),
+            entry("http", "my-http", Some("Custom models"), false),
+            entry("openai", "cloud", Some("OpenAI"), false),
+            entry("whisper", "local", Some("ggerganov"), false),
+            entry("parakeet", "nemotron", Some("parakeet"), true),
+            entry("moonshine", "moon-tiny", Some("moonshine"), true),
+            entry("voxtral", "vox-q4", Some("voxtral"), true),
         ];
-        let layout: Vec<String> = rows(&entries)
-            .into_iter()
-            .map(|item| {
-                let row = match item.value() {
-                    Row::Blank(_) => String::new(),
-                    Row::Section(_) => format!("section {}", item.label()),
-                    Row::Group(_) => format!("group {}", item.label()),
-                    Row::Model(index) => format!("model {}", entries[*index].id),
-                };
-                if item.is_disabled() {
-                    row
-                } else {
-                    format!("{row} (selectable)")
-                }
-            })
-            .collect();
+
+        let render = |tab: ModelTab| -> Vec<String> {
+            rows(&entries, tab)
+                .into_iter()
+                .map(|item| {
+                    let row = match item.value() {
+                        Row::Blank(_) => String::new(),
+                        Row::Group(_) => format!("group {}", item.label()),
+                        Row::Model(index) => format!("model {}", entries[*index].id),
+                    };
+                    if item.is_disabled() {
+                        row
+                    } else {
+                        format!("{row} (selectable)")
+                    }
+                })
+                .collect()
+        };
+
         assert_eq!(
-            layout,
+            render(ModelTab::Local),
             [
-                "section Custom models",
+                "group Custom models",
                 "",
-                "model custom (selectable)",
+                "model my-cmd (selectable)",
                 "",
-                "section Cloud models",
+                "group ggerganov",
+                "",
+                "model local (selectable)",
+            ]
+        );
+        assert_eq!(
+            render(ModelTab::LocalStreaming),
+            [
+                "group parakeet",
+                "",
+                "model nemotron (selectable)",
+                "",
+                "group moonshine",
+                "",
+                "model moon-tiny (selectable)",
+                "",
+                "group voxtral",
+                "",
+                "model vox-q4 (selectable)",
+            ]
+        );
+        assert_eq!(
+            render(ModelTab::Cloud),
+            [
+                "group Custom models",
+                "",
+                "model my-http (selectable)",
                 "",
                 "group OpenAI",
                 "",
                 "model cloud (selectable)",
-                "",
-                "section Local models",
-                "",
-                "model local (selectable)",
             ]
         );
     }
@@ -243,11 +276,11 @@ mod tests {
     #[test]
     fn a_group_heading_two_runs_still_gives_every_row_its_own_value() {
         let entries = [
-            entry("openai", "a1", Some("A")),
-            entry("openai", "b1", Some("B")),
-            entry("openai", "a2", Some("A")),
+            entry("openai", "a1", Some("A"), false),
+            entry("openai", "b1", Some("B"), false),
+            entry("openai", "a2", Some("A"), false),
         ];
-        let rows = rows(&entries);
+        let rows = rows(&entries, ModelTab::Cloud);
         for (i, first) in rows.iter().enumerate() {
             for second in &rows[i + 1..] {
                 assert!(first.value() != second.value());

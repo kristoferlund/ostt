@@ -59,6 +59,10 @@ impl TestEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_https_proxy(args, "http://127.0.0.1:9")
+    }
+
+    fn run_with_https_proxy(&self, args: &[&str], https_proxy: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_ostt"))
             .args(args)
             .env("HOME", self.root.path())
@@ -73,7 +77,7 @@ impl TestEnv {
             .env_remove("all_proxy")
             .env_remove("https_proxy")
             .env_remove("no_proxy")
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", https_proxy)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .output()
             .unwrap()
@@ -97,6 +101,7 @@ fn assert_catalog_entry_contract(entry: &Value) {
         "installed",
         "active",
         "local",
+        "streaming",
         "description",
         "languages",
         "size_mb",
@@ -113,6 +118,10 @@ fn assert_catalog_entry_contract(entry: &Value) {
     assert!(entry["name"].is_string());
     assert!(entry["active"].is_boolean());
     let local = entry["local"].as_bool().expect("local bool");
+    let streaming = entry["streaming"].as_bool().expect("streaming bool");
+    if !local {
+        assert!(!streaming);
+    }
     assert!(entry["description"].is_string() || entry["description"].is_null());
     assert!(entry["languages"].is_array() || entry["languages"].is_null());
     if let Some(langs) = entry["languages"].as_array() {
@@ -307,7 +316,8 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
             "recommended_hardware": "8GB+ RAM",
             "sha256": "a".repeat(64),
             "category": "canonical",
-            "group_id": "test-group"
+            "group_id": "test-group",
+            "streaming": true
         }),
         serde_json::json!({
             "id": "uninstalled-model",
@@ -321,6 +331,34 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
             "sha256": "b".repeat(64),
             "category": null,
             "group_id": null
+        }),
+        serde_json::json!({
+            "id": "moonshine-streaming-tiny",
+            "provider_id": "moonshine",
+            "name": "Moonshine Streaming Tiny",
+            "description": "Compact streaming English model",
+            "languages": ["en"],
+            "size_mb": 49,
+            "url": "https://example.com/moonshine-streaming-tiny.gguf",
+            "recommended_hardware": "Any supported machine",
+            "sha256": "c".repeat(64),
+            "category": "canonical",
+            "group_id": "moonshine",
+            "streaming": true
+        }),
+        serde_json::json!({
+            "id": "voxtral-mini-4b-realtime-q4",
+            "provider_id": "voxtral",
+            "name": "Voxtral Mini 4B Realtime Q4_K_M",
+            "description": "Multilingual realtime streaming model",
+            "languages": ["en", "fr", "de"],
+            "size_mb": 2700,
+            "url": "https://example.com/voxtral-mini-4b-realtime-q4.gguf",
+            "recommended_hardware": "GPU or Apple Silicon",
+            "sha256": "d".repeat(64),
+            "category": "canonical",
+            "group_id": "voxtral",
+            "streaming": true
         }),
     ]);
 
@@ -347,6 +385,7 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
         .expect("installed local model");
     assert_catalog_entry_contract(installed);
     assert_eq!(installed["local"], true);
+    assert_eq!(installed["streaming"], true);
     assert_eq!(installed["installed"], true);
     assert_eq!(installed["size_mb"], 512);
     assert_eq!(installed["languages"], serde_json::json!(["sv", "en"]));
@@ -361,6 +400,7 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
         .expect("uninstalled local model");
     assert_catalog_entry_contract(uninstalled);
     assert_eq!(uninstalled["local"], true);
+    assert_eq!(uninstalled["streaming"], false);
     assert_eq!(uninstalled["installed"], false);
     assert_eq!(uninstalled["size_mb"], 740);
     assert_eq!(uninstalled["languages"], serde_json::json!(["multi"]));
@@ -384,6 +424,12 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
     assert!(all_entries.iter().any(|e| e["provider"] == "command"));
     assert!(all_entries.iter().any(|e| e["provider"] == "http"));
     assert!(all_entries.iter().any(|e| e["provider"] == "parakeet"));
+    assert!(all_entries
+        .iter()
+        .any(|e| e["provider"] == "moonshine" && e["streaming"] == true));
+    assert!(all_entries
+        .iter()
+        .any(|e| e["provider"] == "voxtral" && e["streaming"] == true));
     for entry in &all_entries {
         assert_catalog_entry_contract(entry);
     }
@@ -395,6 +441,118 @@ endpoint = "https://example.com/v1/transcribe?token=topsecret"
     assert!(human_stdout.contains("parakeet/installed-model"));
     assert!(human_stdout.contains("[installed]"));
     assert!(serde_json::from_str::<Value>(&human_stdout).is_err());
+}
+
+/// The Omarchy plugin chooses stream mode from `streaming` in
+/// `ostt model current --format json`.
+#[test]
+fn model_current_json_contract_reports_streaming_for_local_models() {
+    let env = TestEnv::with_config("[audio]\ndevice = \"default\"\n");
+    let registry_entry = |provider: &str, id: &str, streaming: bool| {
+        serde_json::json!({
+            "id": id,
+            "provider_id": provider,
+            "name": id,
+            "description": "",
+            "languages": ["en"],
+            "size_mb": 49,
+            "url": format!("https://example.com/{id}.gguf"),
+            "recommended_hardware": null,
+            "sha256": "c".repeat(64),
+            "category": null,
+            "group_id": null,
+            "streaming": streaming
+        })
+    };
+    env.write_registry_cache(&[
+        registry_entry("moonshine", "moonshine-streaming-tiny", true),
+        registry_entry("parakeet", "parakeet-ultra", false),
+    ]);
+
+    for (provider, model_id, local, streaming) in [
+        ("moonshine", "moonshine-streaming-tiny", true, true),
+        ("parakeet", "parakeet-ultra", true, false),
+        ("openai", "whisper-1", false, false),
+    ] {
+        std::fs::write(
+            env.config.join("ostt/ostt.toml"),
+            format!(
+                "[audio]\ndevice = \"default\"\n\n\
+                 [transcription]\nprovider = \"{provider}\"\nmodel = \"{model_id}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let output = env.run(&["model", "current", "--format", "json"]);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let current: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            current,
+            serde_json::json!({
+                "model": format!("{provider}/{model_id}"),
+                "provider": provider,
+                "model_id": model_id,
+                "local": local,
+                "streaming": streaming,
+            })
+        );
+    }
+}
+
+/// A registry cached by ostt 0.0.37 or older does not record `streaming`.
+/// `model current` resolves it from the installed file, offline, and saves
+/// the answer instead of fetching the registry.
+#[test]
+fn model_current_json_resolves_streaming_from_an_older_registry_cache_offline() {
+    let env = TestEnv::with_config(
+        "[audio]\ndevice = \"default\"\n\n[transcription]\nprovider = \"parakeet\"\nmodel = \"old-cache\"\n",
+    );
+    env.write_registry_cache(&[serde_json::json!({
+        "id": "old-cache",
+        "provider_id": "parakeet",
+        "name": "Old cache",
+        "description": "",
+        "languages": ["en"],
+        "size_mb": 1,
+        "url": "https://example.com/old-cache.gguf",
+        "recommended_hardware": null,
+        "sha256": "c".repeat(64),
+        "category": null,
+        "group_id": null
+    })]);
+    // Not a loadable model, so inspecting it fails and it is saved as not
+    // streaming.
+    std::fs::write(env.data.join("ostt/models/old-cache.gguf"), b"not a model").unwrap();
+
+    // Every HTTPS request would go through this proxy, so a connection to it
+    // means `model current` went to the network.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let output = env.run_with_https_proxy(&["model", "current", "--format", "json"], &proxy_url);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let current: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(current["streaming"], false);
+    assert!(
+        proxy.accept().is_err(),
+        "model current must not fetch the registry"
+    );
+    let cache: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(env.data.join("ostt/models/registry.json")).unwrap())
+            .unwrap();
+    assert_eq!(cache[0]["streaming"], false);
 }
 
 #[tokio::test]

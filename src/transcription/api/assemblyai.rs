@@ -278,7 +278,7 @@ pub(super) async fn transcribe(
             } else if e.is_timeout() {
                 "Request to AssemblyAI timed out. The API server is not responding.".to_string()
             } else {
-                format!("AssemblyAI network error: {e}")
+                format!("AssemblyAI network error: {}", e.without_url())
             };
             return Err(anyhow::anyhow!(error_msg));
         }
@@ -330,7 +330,7 @@ pub(super) async fn transcribe(
                     "AssemblyAI poll request timed out. The API server is not responding."
                         .to_string()
                 } else {
-                    format!("AssemblyAI poll network error: {e}")
+                    format!("AssemblyAI poll network error: {}", e.without_url())
                 };
                 return Err(anyhow::anyhow!(error_msg));
             }
@@ -456,7 +456,7 @@ async fn try_upload(
                     "Request to AssemblyAI timed out. The API server is not responding."
                 )
             } else {
-                anyhow::anyhow!("AssemblyAI network error: {e}")
+                anyhow::anyhow!("AssemblyAI network error: {}", e.without_url())
             };
             UploadAttemptError::Retryable(err)
         })?;
@@ -487,6 +487,7 @@ async fn try_upload(
 
 /// Formats HTTP error codes into human-readable messages.
 fn format_error(status: u16, error_body: &str) -> String {
+    tracing::error!("AssemblyAI API error (status {status}): {error_body}");
     match status {
         401 => "AssemblyAI API key is invalid or expired. Please run 'ostt auth' to update your API key.".to_string(),
         403 => "You don't have permission to use AssemblyAI's API. Check your API key and account status.".to_string(),

@@ -674,6 +674,7 @@ async fn convert_to_local_wav(
         if stderr.is_empty() {
             anyhow::bail!("ffmpeg failed to convert audio for local transcription.");
         }
+        tracing::error!("ffmpeg failed to convert audio for local transcription: {stderr}");
         anyhow::bail!("ffmpeg failed to convert audio for local transcription: {stderr}");
     }
 

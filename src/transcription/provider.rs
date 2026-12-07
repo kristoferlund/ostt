@@ -17,6 +17,8 @@ pub enum TranscriptionProvider {
     ElevenLabs,
     Whisper,
     Parakeet,
+    Moonshine,
+    Voxtral,
     Mistral,
     Command,
     Http,
@@ -34,6 +36,8 @@ impl TranscriptionProvider {
             TranscriptionProvider::ElevenLabs => "elevenlabs",
             TranscriptionProvider::Whisper => "whisper",
             TranscriptionProvider::Parakeet => "parakeet",
+            TranscriptionProvider::Moonshine => "moonshine",
+            TranscriptionProvider::Voxtral => "voxtral",
             TranscriptionProvider::Mistral => "mistral",
             TranscriptionProvider::Command => "command",
             TranscriptionProvider::Http => "http",
@@ -51,6 +55,8 @@ impl TranscriptionProvider {
             TranscriptionProvider::ElevenLabs => "ElevenLabs",
             TranscriptionProvider::Whisper => "Whisper (local)",
             TranscriptionProvider::Parakeet => "Parakeet (local)",
+            TranscriptionProvider::Moonshine => "Moonshine (local)",
+            TranscriptionProvider::Voxtral => "Voxtral (local)",
             TranscriptionProvider::Mistral => "Mistral",
             TranscriptionProvider::Command => "External command",
             TranscriptionProvider::Http => "OpenAI-compatible HTTP",
@@ -68,6 +74,8 @@ impl TranscriptionProvider {
             "elevenlabs" => Some(TranscriptionProvider::ElevenLabs),
             "whisper" => Some(TranscriptionProvider::Whisper),
             "parakeet" => Some(TranscriptionProvider::Parakeet),
+            "moonshine" => Some(TranscriptionProvider::Moonshine),
+            "voxtral" => Some(TranscriptionProvider::Voxtral),
             "mistral" => Some(TranscriptionProvider::Mistral),
             "command" => Some(TranscriptionProvider::Command),
             "http" => Some(TranscriptionProvider::Http),
@@ -86,6 +94,8 @@ impl TranscriptionProvider {
             TranscriptionProvider::ElevenLabs,
             TranscriptionProvider::Whisper,
             TranscriptionProvider::Parakeet,
+            TranscriptionProvider::Moonshine,
+            TranscriptionProvider::Voxtral,
             TranscriptionProvider::Mistral,
             TranscriptionProvider::Command,
             TranscriptionProvider::Http,
@@ -101,6 +111,8 @@ impl TranscriptionProvider {
             self,
             TranscriptionProvider::Whisper
                 | TranscriptionProvider::Parakeet
+                | TranscriptionProvider::Moonshine
+                | TranscriptionProvider::Voxtral
                 | TranscriptionProvider::Command
                 | TranscriptionProvider::Http
         )
@@ -110,7 +122,10 @@ impl TranscriptionProvider {
     pub fn is_local(&self) -> bool {
         matches!(
             self,
-            TranscriptionProvider::Whisper | TranscriptionProvider::Parakeet
+            TranscriptionProvider::Whisper
+                | TranscriptionProvider::Parakeet
+                | TranscriptionProvider::Moonshine
+                | TranscriptionProvider::Voxtral
         )
     }
 

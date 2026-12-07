@@ -200,9 +200,10 @@ pub async fn transcribe(config: &TranscriptionConfig, audio_path: &Path) -> anyh
         TranscriptionProvider::AssemblyAI => assemblyai::transcribe(config, audio_path).await,
         TranscriptionProvider::Berget => berget::transcribe(config, audio_path).await,
         TranscriptionProvider::ElevenLabs => elevenlabs::transcribe(config, audio_path).await,
-        TranscriptionProvider::Whisper | TranscriptionProvider::Parakeet => {
-            local::transcribe(config, audio_path).await
-        }
+        TranscriptionProvider::Whisper
+        | TranscriptionProvider::Parakeet
+        | TranscriptionProvider::Moonshine
+        | TranscriptionProvider::Voxtral => local::transcribe(config, audio_path).await,
         TranscriptionProvider::Mistral => mistral::transcribe(config, audio_path).await,
         TranscriptionProvider::Command => command::transcribe(config, audio_path).await,
         TranscriptionProvider::Http => http::transcribe(config, audio_path).await,
@@ -228,6 +229,7 @@ pub(crate) fn option_schema(provider_id: &str, model_id: &str) -> Option<ModelOp
         TranscriptionProvider::Mistral => mistral::option_schema(model_id),
         TranscriptionProvider::Whisper => local::option_schema(model_id),
         TranscriptionProvider::Parakeet => local::parakeet_option_schema(model_id),
+        TranscriptionProvider::Moonshine | TranscriptionProvider::Voxtral => None,
         TranscriptionProvider::Http => http::option_schema(model_id),
         TranscriptionProvider::Command => None,
     }
@@ -253,6 +255,8 @@ pub(crate) fn validate_params(
         TranscriptionProvider::Http => http::validate_options(full_model_id, options),
         TranscriptionProvider::Deepgram
         | TranscriptionProvider::Parakeet
+        | TranscriptionProvider::Moonshine
+        | TranscriptionProvider::Voxtral
         | TranscriptionProvider::Command => Ok(()),
     }
 }
