@@ -45,6 +45,17 @@ pub(crate) fn build_preflight_context(
     Ok(TranscriptionPreflightContext { selected_model })
 }
 
+/// The model a command will use and its provider, resolved without loading
+/// credentials, so a request the provider cannot serve fails first.
+pub(crate) fn selected_provider(
+    ostt_config: &OsttConfig,
+    model_override: Option<SelectedModel>,
+) -> anyhow::Result<(SelectedModel, super::TranscriptionProvider)> {
+    let selected_model = resolve_selected_model(ostt_config, model_override)?;
+    let provider = super::provider_for(&selected_model)?;
+    Ok((selected_model, provider))
+}
+
 fn resolve_selected_model(
     ostt_config: &OsttConfig,
     model_override: Option<SelectedModel>,

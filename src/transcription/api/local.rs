@@ -1,14 +1,23 @@
+use std::future::Future;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use super::TranscriptionConfig;
 use crate::config::ModelOptionValue;
-use crate::transcription::engine::LocalTranscriptionConfig;
+use crate::transcription::engine::{
+    LocalTranscriptionConfig, PartialTranscript, StreamEvent, StreamEvents, StreamInput,
+};
 use crate::transcription::{
-    daemon_client::{probe_daemon, request_transcription, DaemonTranscriptionError},
+    daemon::pcm_s16le_bytes_to_f32,
+    daemon_client::{
+        probe_daemon, request_transcription, start_daemon_stream, DaemonError, DaemonStreamWriter,
+    },
     local_models::resolve_installed_model_path,
     model::{ModelOptionKind, ModelOptionSchema, ModelOptionSpec},
 };
 use indexmap::IndexMap;
+use tokio::sync::mpsc;
 
 /// Params older versions accepted that no longer have any effect. Configs that
 /// still set them keep loading; they are ignored rather than rejected.
@@ -67,16 +76,18 @@ pub(super) async fn transcribe(
     let mut local_config = LocalTranscriptionConfig::default();
     apply_params(config, &mut local_config);
 
-    if let Some(text) =
-        try_daemon_transcription(&config.model_id, audio_path, &local_config).await?
+    if let Some(text) = with_daemon(&config.model_id, "transcription", || {
+        request_transcription(&config.model_id, audio_path, &local_config)
+    })
+    .await?
     {
+        tracing::info!(
+            "local daemon transcription completed for model '{}'",
+            config.model_id
+        );
         return Ok(text);
     }
 
-    tracing::info!(
-        "local transcription mode: in-process (daemon unavailable or not usable for model '{}')",
-        config.model_id
-    );
     let model_path = resolve_installed_model_path(&config.model_id)?;
     let audio_path = audio_path.to_path_buf();
 
@@ -94,6 +105,199 @@ pub(super) async fn transcribe(
     .map_err(|err| anyhow::anyhow!("Local transcription runtime task failed: {err}"))??;
 
     Ok(text)
+}
+
+/// Items produced by the blocking stdin PCM reader and fed into [`LocalStreamSession::run`].
+pub(crate) enum PcmStreamItem {
+    /// Even-length slice of 16 kHz mono signed 16-bit little-endian PCM bytes.
+    Bytes(Vec<u8>),
+    /// End of audio.
+    Eof,
+    /// Input stream error (empty stdin or an I/O error).
+    Error(anyhow::Error),
+}
+
+/// Where a streaming session's audio goes.
+enum AudioSink {
+    Daemon(DaemonStreamWriter),
+    InProcess(mpsc::Sender<StreamInput>),
+}
+
+impl AudioSink {
+    async fn send(&mut self, pcm: Vec<u8>) -> anyhow::Result<()> {
+        match self {
+            Self::Daemon(writer) => writer.send_pcm_chunk(&pcm).await,
+            Self::InProcess(audio) => audio
+                .send(StreamInput::Audio(pcm_s16le_bytes_to_f32(&pcm)))
+                .await
+                .map_err(|_| anyhow::anyhow!("the streaming session has ended")),
+        }
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Daemon(writer) => writer.finish_audio().await,
+            Self::InProcess(audio) => audio
+                .send(StreamInput::End)
+                .await
+                .map_err(|_| anyhow::anyhow!("the streaming session has ended")),
+        }
+    }
+}
+
+/// A streaming session on the running local daemon or, failing that, on a
+/// model loaded in-process.
+pub(crate) struct LocalStreamSession {
+    audio: AudioSink,
+    events: StreamEvents,
+}
+
+/// The result of a streaming session.
+pub(crate) struct StreamedTranscript {
+    pub(crate) text: String,
+    /// When the end of audio was sent to the model.
+    pub(crate) audio_ended: Instant,
+}
+
+/// Opens a streaming session for `config`: on the daemon when it holds the
+/// model, in-process otherwise.
+///
+/// Fails before any audio is read when the model does not stream
+/// ([`crate::error::StreamingNotSupported`]) or the daemon is busy
+/// ([`crate::error::DaemonBusy`]).
+pub(crate) async fn open_stream(
+    config: &TranscriptionConfig,
+) -> anyhow::Result<LocalStreamSession> {
+    let mut local_config = LocalTranscriptionConfig::default();
+    apply_params(config, &mut local_config);
+
+    if let Some((writer, events)) = with_daemon(&config.model_id, "streaming", || {
+        start_daemon_stream(&config.model_id, &local_config)
+    })
+    .await?
+    {
+        return Ok(LocalStreamSession {
+            audio: AudioSink::Daemon(writer),
+            events,
+        });
+    }
+
+    let model_path = resolve_installed_model_path(&config.model_id)?;
+    let worker = crate::transcription::engine::start_stream(
+        move || {
+            let model = crate::transcription::engine::load_model(&model_path)?;
+            tracing::info!(
+                "local streaming: backend active: {}",
+                crate::transcription::engine::backend_details(&model)
+            );
+            Ok(model)
+        },
+        format!("{}/{}", config.provider.id(), config.model_id),
+        local_config,
+    )
+    .await?;
+    Ok(LocalStreamSession {
+        audio: AudioSink::InProcess(worker.audio),
+        events: worker.events,
+    })
+}
+
+impl LocalStreamSession {
+    /// Streams the audio from `pcm` until its end, passes each new partial to
+    /// `on_partial`, and returns the final transcript.
+    ///
+    /// Partials that `on_partial` is too slow for are skipped; the session
+    /// itself never waits for it. Errors of the model or daemon are returned as
+    /// [`crate::error::ProviderError`]; input errors and errors of
+    /// `on_partial` are returned as they are.
+    pub(crate) async fn run(
+        self,
+        pcm: mpsc::Receiver<PcmStreamItem>,
+        mut on_partial: impl AsyncFnMut(&PartialTranscript) -> anyhow::Result<()>,
+    ) -> anyhow::Result<StreamedTranscript> {
+        let Self { audio, mut events } = self;
+        let audio_ended = Arc::new(OnceLock::new());
+        let mut forwarder = tokio::spawn(forward_audio(pcm, audio, Arc::clone(&audio_ended)));
+
+        let result = async {
+            // Set once the forwarder is done; kept open until the session ends.
+            let mut finished_sink = None;
+            let mut last = PartialTranscript::default();
+            loop {
+                tokio::select! {
+                    biased;
+                    forwarded = &mut forwarder, if finished_sink.is_none() => {
+                        let (sink, result) = forwarded
+                            .map_err(|err| anyhow::anyhow!("Audio input task failed: {err}"))?;
+                        finished_sink = Some(sink);
+                        result?;
+                    }
+                    event = events.next() => match event {
+                        StreamEvent::Partial(partial) => {
+                            if partial != last {
+                                on_partial(&partial).await?;
+                                last = partial;
+                            }
+                        }
+                        StreamEvent::Done(result) => {
+                            let text = result
+                                .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
+                            return Ok(StreamedTranscript {
+                                text,
+                                audio_ended: audio_ended.get().copied().unwrap_or_else(Instant::now),
+                            });
+                        }
+                    },
+                }
+            }
+        }
+        .await;
+
+        // Stdin may still be open; stop taking audio from it.
+        forwarder.abort();
+        result
+    }
+}
+
+/// Passes the audio from `pcm` to `sink` up to its end and records when that
+/// was. Fails only on an input error: if the session stops taking audio, the
+/// session's result says why.
+///
+/// Hands the sink back rather than closing it: to the daemon a closed sink
+/// means the client has gone, and the stream error that follows could reach
+/// the session before this task's input error.
+async fn forward_audio(
+    pcm: mpsc::Receiver<PcmStreamItem>,
+    mut sink: AudioSink,
+    audio_ended: Arc<OnceLock<Instant>>,
+) -> (AudioSink, anyhow::Result<()>) {
+    let result = forward_until_end(pcm, &mut sink, &audio_ended).await;
+    (sink, result)
+}
+
+async fn forward_until_end(
+    mut pcm: mpsc::Receiver<PcmStreamItem>,
+    sink: &mut AudioSink,
+    audio_ended: &OnceLock<Instant>,
+) -> anyhow::Result<()> {
+    loop {
+        let sent = match pcm.recv().await {
+            Some(PcmStreamItem::Bytes(bytes)) => sink.send(bytes).await,
+            Some(PcmStreamItem::Eof) => {
+                let _ = audio_ended.set(Instant::now());
+                if let Err(err) = sink.finish().await {
+                    tracing::warn!("streaming session did not take the end of audio: {err:#}");
+                }
+                return Ok(());
+            }
+            Some(PcmStreamItem::Error(err)) => return Err(err),
+            None => anyhow::bail!("Audio input stream closed unexpectedly."),
+        };
+        if let Err(err) = sent {
+            tracing::warn!("streaming session stopped taking audio: {err:#}");
+            return Ok(());
+        }
+    }
 }
 
 fn apply_params(config: &TranscriptionConfig, local_config: &mut LocalTranscriptionConfig) {
@@ -115,46 +319,51 @@ fn apply_params(config: &TranscriptionConfig, local_config: &mut LocalTranscript
     }
 }
 
-async fn try_daemon_transcription(
+/// Runs `request` on the local daemon when it holds `model_id`. Returns
+/// `None` when the work should run in-process instead: no daemon, one with
+/// another model, or one that cannot take the request (e.g. too old).
+async fn with_daemon<T, F>(
     model_id: &str,
-    audio_path: &Path,
-    local_config: &LocalTranscriptionConfig,
-) -> anyhow::Result<Option<String>> {
+    mode: &str,
+    request: impl FnOnce() -> F,
+) -> anyhow::Result<Option<T>>
+where
+    F: Future<Output = Result<T, DaemonError>>,
+{
     let Some(info) = probe_daemon().await else {
         tracing::info!(
-            "local transcription mode: in-process (daemon not running, selected model '{}')",
-            model_id
+            "local {mode} mode: in-process (daemon not running, selected model '{model_id}')"
         );
         return Ok(None);
     };
     if info.model_id != model_id {
         tracing::info!(
-            "local transcription mode: in-process (daemon loaded model '{}', selected model '{}')",
-            info.model_id,
-            model_id
+            "local {mode} mode: in-process (daemon loaded model '{}', selected model '{model_id}')",
+            info.model_id
         );
         return Ok(None);
     }
 
-    tracing::info!("local transcription mode: daemon (model '{model_id}')");
-    match request_transcription(model_id, audio_path, local_config).await {
-        Ok(text) => {
-            tracing::info!("local daemon transcription completed for model '{model_id}'");
-            Ok(Some(text))
-        }
-        Err(DaemonTranscriptionError::Unavailable(err)) => {
+    tracing::info!("local {mode} mode: daemon (model '{model_id}')");
+    match request().await {
+        Ok(value) => Ok(Some(value)),
+        Err(DaemonError::Unavailable(err)) => {
             tracing::warn!(
                 "local daemon unreachable for model '{model_id}', falling back in-process: {err}"
             );
             Ok(None)
         }
-        Err(DaemonTranscriptionError::ModelMismatch(msg)) => {
+        Err(DaemonError::ModelMismatch(msg)) => {
             tracing::info!(
                 "local daemon switched models concurrently ({msg}), falling back in-process"
             );
             Ok(None)
         }
-        Err(DaemonTranscriptionError::Failed(err)) => Err(err),
+        Err(DaemonError::Busy(msg)) => Err(crate::error::DaemonBusy(msg).into()),
+        Err(DaemonError::StreamingNotSupported(msg)) => {
+            Err(crate::error::StreamingNotSupported(msg).into())
+        }
+        Err(DaemonError::Failed(err)) => Err(err),
     }
 }
 
@@ -276,5 +485,145 @@ mod tests {
         assert_eq!(local_config.vocabulary, ["OSTT", "Kubernetes"]);
         assert_eq!(local_config.prompt.as_deref(), Some("A Rust code review."));
         assert!(option_schema("turbo").unwrap().option("prompt").is_some());
+    }
+
+    /// A session whose model is played by the test: `partials` are published
+    /// as they would be, then `done` ends the session.
+    fn scripted_session(
+        partials: &[(&str, &str)],
+        done: Option<anyhow::Result<String>>,
+    ) -> (LocalStreamSession, mpsc::Receiver<StreamInput>) {
+        let (audio_tx, audio_rx) = mpsc::channel(4);
+        let (partial_tx, partial) = tokio::sync::watch::channel(PartialTranscript::default());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let partials: Vec<PartialTranscript> = partials
+            .iter()
+            .map(|(committed, tentative)| PartialTranscript {
+                committed: (*committed).into(),
+                tentative: (*tentative).into(),
+            })
+            .collect();
+        tokio::spawn(async move {
+            for partial in partials {
+                partial_tx.send_replace(partial);
+                // Let the session take each one.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut done_tx = Some(done_tx);
+            if let Some(done) = done {
+                let _ = done_tx.take().unwrap().send(done);
+            }
+            // Stay open like a session that is still running.
+            std::future::pending::<()>().await;
+            drop((partial_tx, done_tx));
+        });
+        let session = LocalStreamSession {
+            audio: AudioSink::InProcess(audio_tx),
+            events: StreamEvents {
+                partial,
+                done: done_rx,
+            },
+        };
+        (session, audio_rx)
+    }
+
+    async fn run_collecting(
+        session: LocalStreamSession,
+        pcm: mpsc::Receiver<PcmStreamItem>,
+    ) -> (anyhow::Result<StreamedTranscript>, Vec<(String, String)>) {
+        let mut seen = Vec::new();
+        let result = session
+            .run(pcm, async |partial: &PartialTranscript| {
+                seen.push((partial.committed.clone(), partial.tentative.clone()));
+                Ok(())
+            })
+            .await;
+        (result, seen)
+    }
+
+    #[tokio::test]
+    async fn stream_session_passes_on_only_changed_partials() {
+        let (session, _audio) = scripted_session(
+            &[
+                // An empty first snapshot says nothing.
+                ("", ""),
+                ("Hej", " då"),
+                ("Hej", " då"),
+                // A retraction to empty is a change.
+                ("", ""),
+                ("Hej då", ""),
+            ],
+            Some(Ok("Hej då.".into())),
+        );
+        let (_pcm_tx, pcm) = mpsc::channel(4);
+        let (result, seen) = run_collecting(session, pcm).await;
+        assert_eq!(result.unwrap().text, "Hej då.");
+        assert_eq!(
+            seen,
+            [
+                ("Hej".to_string(), " då".to_string()),
+                (String::new(), String::new()),
+                ("Hej då".to_string(), String::new()),
+            ]
+        );
+    }
+
+    /// Stdin stays open in each case: the session must still end promptly.
+    #[tokio::test]
+    async fn stream_session_ends_on_output_error_model_error_or_early_final_while_stdin_is_open() {
+        let (session, _audio) = scripted_session(&[("hi", "")], None);
+        let (_pcm_tx, pcm) = mpsc::channel(4);
+        let err = session
+            .run(pcm, async |_: &PartialTranscript| {
+                Err(anyhow::anyhow!("broken pipe"))
+            })
+            .await
+            .err()
+            .expect("an output error ends the session");
+        assert_eq!(err.to_string(), "broken pipe");
+
+        let (session, _audio) = scripted_session(&[], Some(Err(anyhow::anyhow!("engine boom"))));
+        let (_pcm_tx, pcm) = mpsc::channel(4);
+        let err = run_collecting(session, pcm).await.0.err().unwrap();
+        assert!(err.is::<crate::error::ProviderError>());
+
+        let (session, _audio) = scripted_session(&[], Some(Ok("done early".into())));
+        let (_pcm_tx, pcm) = mpsc::channel(4);
+        assert_eq!(
+            run_collecting(session, pcm).await.0.unwrap().text,
+            "done early"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_session_forwards_audio_and_end_and_returns_input_errors_as_they_are() {
+        let (session, mut audio) = scripted_session(&[], None);
+        let (pcm_tx, pcm) = mpsc::channel(4);
+        pcm_tx
+            .send(PcmStreamItem::Bytes(vec![0, 0x40, 0, 0xc0]))
+            .await
+            .unwrap();
+        pcm_tx.send(PcmStreamItem::Eof).await.unwrap();
+        let run = run_collecting(session, pcm);
+        let model = async {
+            assert!(
+                matches!(audio.recv().await, Some(StreamInput::Audio(samples)) if samples == [0.5, -0.5])
+            );
+            assert!(matches!(audio.recv().await, Some(StreamInput::End)));
+        };
+        tokio::select! {
+            _ = run => panic!("the session ended without a result"),
+            () = model => {}
+        }
+
+        let (session, _audio) = scripted_session(&[], None);
+        let (pcm_tx, pcm) = mpsc::channel(4);
+        pcm_tx
+            .send(PcmStreamItem::Error(anyhow::anyhow!("No audio data")))
+            .await
+            .unwrap();
+        let err = run_collecting(session, pcm).await.0.err().unwrap();
+        assert!(!err.is::<crate::error::ProviderError>());
+        assert_eq!(err.to_string(), "No audio data");
     }
 }

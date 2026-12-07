@@ -33,7 +33,6 @@ pub async fn handle_retry(
         json,
     } = options;
 
-    output::reject_picker_for_json(json, process.as_deref())?;
     process::check_requested_action(&config_data.process, process.as_deref())?;
     let all_recordings = recording_history::get_all_recordings()?;
 
