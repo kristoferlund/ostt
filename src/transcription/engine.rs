@@ -21,6 +21,8 @@ use crate::transcription::long_audio::{self, SegmentedText, StreamSegmenter};
 pub struct LocalTranscriptionConfig {
     /// Language hint: "auto" or ISO code (e.g. "sv", "en")
     pub language: String,
+    /// Cohere Transcribe 2 can keep or omit disfluencies.
+    pub transcript_style: transcribe_cpp::TranscriptStyle,
     /// Suppress text context from previous segments
     pub no_context: bool,
     /// Sampling temperature (0.0 = greedy/deterministic)
@@ -37,6 +39,7 @@ impl Default for LocalTranscriptionConfig {
     fn default() -> Self {
         Self {
             language: "auto".to_string(),
+            transcript_style: Default::default(),
             no_context: true,
             temperature: 0.0,
             no_speech_thold: 0.6,
@@ -109,8 +112,9 @@ fn provider_for_arch(arch: &str) -> anyhow::Result<&'static str> {
         "parakeet" => Ok("parakeet"),
         "moonshine" | "moonshine_streaming" => Ok("moonshine"),
         "voxtral" | "voxtral_realtime" => Ok("voxtral"),
+        "cohere_v2" => Ok("cohere"),
         other => anyhow::bail!(
-            "Unsupported local model type '{other}'. Supported types: Whisper, Parakeet, Moonshine, and Voxtral."
+            "Unsupported local model type '{other}'. Supported types: Whisper, Parakeet, Moonshine, Voxtral, and Cohere Transcribe 2."
         ),
     }
 }
@@ -457,6 +461,7 @@ fn run_options(
 ) -> RunOptions {
     RunOptions {
         language: (config.language != "auto").then(|| config.language.clone()),
+        transcript_style: config.transcript_style,
         // Models without the feature would ignore these with a warning on every run.
         vocabulary: if supports(Feature::Vocabulary) {
             config.vocabulary.clone()
@@ -552,6 +557,7 @@ mod tests {
         );
         assert_eq!(provider_for_arch("voxtral").unwrap(), "voxtral");
         assert_eq!(provider_for_arch("voxtral_realtime").unwrap(), "voxtral");
+        assert_eq!(provider_for_arch("cohere_v2").unwrap(), "cohere");
         // Other families load in the engine but have no provider, params or
         // UI support yet, so they must be refused rather than filed as Whisper.
         assert!(provider_for_arch("unknown-arch").is_err());

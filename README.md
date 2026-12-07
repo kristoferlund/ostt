@@ -91,6 +91,7 @@ Every local model runs on OSTT's built-in [transcribe.cpp](https://github.com/ha
 | | `parakeet/parakeet-tdt_ctc-110m` | 130 MiB | English, for low-power laptops |
 | **Whisper** (OpenAI) | `whisper/turbo` | 1.5 GB | Multilingual |
 | | `whisper/turbo-q5_0`, `whisper/base` | 548 / 142 MiB | Multilingual, smaller |
+| **Cohere Transcribe 2** | `cohere/transcribe-2.0`, `cohere/transcribe-2.0-nano` | 2.19 GiB / 504 MiB | 14 languages, detected automatically; batch only |
 | **Regional** | `parakeet/pianissimo-sv`, `parakeet/pianissimo-da` | 706 MiB | Swedish, Danish ([Klang AI](https://ostt.ai/guide/pianissimo)) |
 | | `whisper/kb-whisper-*`, `whisper/nb-whisper-*`, `whisper/fi-whisper-*` | 75 MiB to 2.9 GB | Swedish, Norwegian, Finnish |
 
@@ -101,6 +102,7 @@ Language and decoding settings are per model, saved in `~/.config/ostt/ostt.toml
 ```bash
 ostt -m whisper/turbo --param language=sv -c
 ostt model params whisper/turbo         # List the params a model takes
+ostt transcribe speech.wav -m cohere/transcribe-2.0-nano --param transcript_style=clean
 ```
 
 See [Local Models](https://ostt.ai/guide/local-models), [Choosing a Model](https://ostt.ai/guide/choosing-a-model) and [GPU Acceleration](https://ostt.ai/guide/gpu-acceleration).

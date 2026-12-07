@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn form_dialog_wraps_instructions_to_the_width_it_gets() {
-        let instructions = "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, and Voxtral (.gguf, ggml-*.bin).";
+        let instructions = "Paste a Hugging Face model page or a direct model file URL.\nSupported: Whisper, Parakeet, Moonshine, Voxtral, and Cohere Transcribe 2 (.gguf, ggml-*.bin).";
         for width in [40, 50, 100] {
             let rows = render(width, |area_width| {
                 form_dialog(

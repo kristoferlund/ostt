@@ -19,6 +19,7 @@ pub enum TranscriptionProvider {
     Parakeet,
     Moonshine,
     Voxtral,
+    Cohere,
     Mistral,
     Command,
     Http,
@@ -38,6 +39,7 @@ impl TranscriptionProvider {
             TranscriptionProvider::Parakeet => "parakeet",
             TranscriptionProvider::Moonshine => "moonshine",
             TranscriptionProvider::Voxtral => "voxtral",
+            TranscriptionProvider::Cohere => "cohere",
             TranscriptionProvider::Mistral => "mistral",
             TranscriptionProvider::Command => "command",
             TranscriptionProvider::Http => "http",
@@ -57,6 +59,7 @@ impl TranscriptionProvider {
             TranscriptionProvider::Parakeet => "Parakeet (local)",
             TranscriptionProvider::Moonshine => "Moonshine (local)",
             TranscriptionProvider::Voxtral => "Voxtral (local)",
+            TranscriptionProvider::Cohere => "Cohere (local)",
             TranscriptionProvider::Mistral => "Mistral",
             TranscriptionProvider::Command => "External command",
             TranscriptionProvider::Http => "OpenAI-compatible HTTP",
@@ -76,6 +79,7 @@ impl TranscriptionProvider {
             "parakeet" => Some(TranscriptionProvider::Parakeet),
             "moonshine" => Some(TranscriptionProvider::Moonshine),
             "voxtral" => Some(TranscriptionProvider::Voxtral),
+            "cohere" => Some(TranscriptionProvider::Cohere),
             "mistral" => Some(TranscriptionProvider::Mistral),
             "command" => Some(TranscriptionProvider::Command),
             "http" => Some(TranscriptionProvider::Http),
@@ -96,6 +100,7 @@ impl TranscriptionProvider {
             TranscriptionProvider::Parakeet,
             TranscriptionProvider::Moonshine,
             TranscriptionProvider::Voxtral,
+            TranscriptionProvider::Cohere,
             TranscriptionProvider::Mistral,
             TranscriptionProvider::Command,
             TranscriptionProvider::Http,
@@ -113,6 +118,7 @@ impl TranscriptionProvider {
                 | TranscriptionProvider::Parakeet
                 | TranscriptionProvider::Moonshine
                 | TranscriptionProvider::Voxtral
+                | TranscriptionProvider::Cohere
                 | TranscriptionProvider::Command
                 | TranscriptionProvider::Http
         )
@@ -126,6 +132,7 @@ impl TranscriptionProvider {
                 | TranscriptionProvider::Parakeet
                 | TranscriptionProvider::Moonshine
                 | TranscriptionProvider::Voxtral
+                | TranscriptionProvider::Cohere
         )
     }
 

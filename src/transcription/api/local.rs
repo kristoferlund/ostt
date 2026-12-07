@@ -59,6 +59,20 @@ pub(super) fn parakeet_option_schema(model_id: &str) -> Option<ModelOptionSchema
     (!model_id.is_empty()).then(|| ModelOptionSchema::new(PARAKEET_OPTIONS))
 }
 
+pub(super) fn cohere_option_schema(model_id: &str) -> Option<ModelOptionSchema> {
+    const COHERE_OPTIONS: &[ModelOptionSpec] = &[
+        ModelOptionSpec {
+            name: "language",
+            kind: ModelOptionKind::String,
+        },
+        ModelOptionSpec {
+            name: "transcript_style",
+            kind: ModelOptionKind::String,
+        },
+    ];
+    (!model_id.is_empty()).then(|| ModelOptionSchema::new(COHERE_OPTIONS))
+}
+
 pub(super) fn validate_options(
     full_model_id: &str,
     options: &IndexMap<String, ModelOptionValue>,
@@ -301,6 +315,11 @@ async fn forward_until_end(
 }
 
 fn apply_params(config: &TranscriptionConfig, local_config: &mut LocalTranscriptionConfig) {
+    local_config.transcript_style = match config.option_string("transcript_style") {
+        Some("clean") => transcribe_cpp::TranscriptStyle::Clean,
+        Some("verbatim") => transcribe_cpp::TranscriptStyle::Verbatim,
+        _ => transcribe_cpp::TranscriptStyle::Default,
+    };
     if let Some(language) = config.option_string("language") {
         local_config.language = language.to_string();
     }
@@ -444,6 +463,35 @@ mod tests {
         // has no entropy check for entropy_thold to control.
         assert!(schema.option("no_timestamps").is_none());
         assert!(schema.option("entropy_thold").is_none());
+    }
+
+    #[test]
+    fn cohere_clean_style_reaches_daemon_requests_and_typos_are_rejected() {
+        let id = "transcribe-2.0-nano";
+        let params = IndexMap::from([(
+            "transcript_style".into(),
+            ModelOptionValue::String("clean".into()),
+        )]);
+        crate::config::file::validate_params_for_model("cohere", id, &params).unwrap();
+        let config = TranscriptionConfig::new_local(
+            crate::transcription::TranscriptionProvider::Cohere,
+            id.into(),
+            Vec::new(),
+            params,
+        );
+        let mut local = LocalTranscriptionConfig::default();
+        apply_params(&config, &mut local);
+        let request = serde_json::to_vec(&local).unwrap();
+        let received: LocalTranscriptionConfig = serde_json::from_slice(&request).unwrap();
+        assert_eq!(
+            received.transcript_style,
+            transcribe_cpp::TranscriptStyle::Clean
+        );
+        let typo = IndexMap::from([(
+            "transcript_style".into(),
+            ModelOptionValue::String("cleen".into()),
+        )]);
+        assert!(crate::config::file::validate_params_for_model("cohere", id, &typo).is_err());
     }
 
     #[test]

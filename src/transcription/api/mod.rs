@@ -203,6 +203,7 @@ pub async fn transcribe(config: &TranscriptionConfig, audio_path: &Path) -> anyh
         TranscriptionProvider::Whisper
         | TranscriptionProvider::Parakeet
         | TranscriptionProvider::Moonshine
+        | TranscriptionProvider::Cohere
         | TranscriptionProvider::Voxtral => local::transcribe(config, audio_path).await,
         TranscriptionProvider::Mistral => mistral::transcribe(config, audio_path).await,
         TranscriptionProvider::Command => command::transcribe(config, audio_path).await,
@@ -229,6 +230,7 @@ pub(crate) fn option_schema(provider_id: &str, model_id: &str) -> Option<ModelOp
         TranscriptionProvider::Mistral => mistral::option_schema(model_id),
         TranscriptionProvider::Whisper => local::option_schema(model_id),
         TranscriptionProvider::Parakeet => local::parakeet_option_schema(model_id),
+        TranscriptionProvider::Cohere => local::cohere_option_schema(model_id),
         TranscriptionProvider::Moonshine | TranscriptionProvider::Voxtral => None,
         TranscriptionProvider::Http => http::option_schema(model_id),
         TranscriptionProvider::Command => None,
@@ -252,6 +254,17 @@ pub(crate) fn validate_params(
         TranscriptionProvider::ElevenLabs => elevenlabs::validate_options(full_model_id, options),
         TranscriptionProvider::Mistral => mistral::validate_options(full_model_id, options),
         TranscriptionProvider::Whisper => local::validate_options(full_model_id, options),
+        TranscriptionProvider::Cohere => {
+            if let Some(style) = options.get("transcript_style") {
+                validate_string_value(
+                    full_model_id,
+                    "transcript_style",
+                    style,
+                    &["verbatim", "clean"],
+                )?;
+            }
+            Ok(())
+        }
         TranscriptionProvider::Http => http::validate_options(full_model_id, options),
         TranscriptionProvider::Deepgram
         | TranscriptionProvider::Parakeet
