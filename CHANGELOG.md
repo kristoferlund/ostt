@@ -23,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - OSTT no longer needs ffmpeg. It reads WAV, AIFF, CAF, MP3, FLAC, Ogg Vorbis, Opus (Ogg, WebM), M4A/MP4/MOV (AAC, ALAC) and Matroska itself, for local models and Berget realtime, and saves recordings as Ogg Opus, FLAC or WAV itself. When ffmpeg is installed, OSTT still uses it for other input formats (such as AMR, WMA and Speex) and for other recording codecs and options. The `.deb`, `.rpm` and Homebrew packages no longer depend on ffmpeg; `.deb` and `.rpm` suggest it. The binary grows by about 1.8 MB.
 - Recordings for cloud models are saved as Ogg Opus at 24 kbit/s, 16 kHz (`output_format = "libopus -b:a 24k -ar 16000"`) instead of MP3 at 16 kbit/s, 12 kHz, for new configs and configs without `[audio] output_format`. A config that sets an MP3 or other ffmpeg-only format keeps it while ffmpeg is installed; without ffmpeg, OSTT records Ogg Opus instead and logs a warning. `ostt record` no longer fails up front when ffmpeg is missing.
-
 - Local models run on `transcribe.cpp` 0.4.2 (was 0.4.0). Model weights are memory-mapped instead of copied into memory, Parakeet models drop a padding frame before the encoder, and Whisper's keyword prompt is a plain comma-separated list instead of `Glossary: …`.
 - `ostt model local remove <provider>/<id>` checks the provider: `whisper/<parakeet-id>` now fails with an error naming the model's provider instead of deleting the Parakeet model. A bare `<id>` works as before.
 - In `ostt model`, a custom model's ID only has to differ from other local models' IDs, so it may now match a cloud model or an `[http.<name>]` or `[command.<name>]` profile.
@@ -36,9 +35,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Moonshine Streaming models no longer crash ostt, or the local daemon, on audio longer than 82 seconds. A longer recording or file is transcribed in chunks split at pauses, and a stream starts a new segment at a pause about every 30 seconds, which also keeps long streams fast and their partials cumulative.
 - Shell completions no longer suggest hidden internal subcommands, such as `daemon run` and its options, and complete file paths for `-o`/`--output`.
 - A model download that is killed no longer leaves its partial file in the models directory: the next download removes it. Downloads are written to a private (0600) temporary file.
-
-### Fixed
-
 - OSTT's full-screen views (`ostt model`, recording, history and the others) look right in macOS Terminal.app before macOS 26 and other terminals without 24-bit color. They drew dimmed text and stray green backgrounds there; they now use the nearest of the 256 or 16 colors the terminal has (ratcn 0.1.1). Set `COLORTERM=truecolor` to force 24-bit color.
 - Piping ostt into a command that stops reading early, such as `ostt daemon status | head -1`, no longer ends with a "failed printing to stdout: Broken pipe" panic. ostt now exits quietly with status 0.
 - When the OSTT data directory is nested so deeply that the daemon's socket path is too long for a Unix socket (about 104 bytes on macOS, 108 on Linux), `ostt daemon start` now says so and names the path, instead of failing with "path must be shorter than SUN_LEN" or timing out. The daemon also checks this before it loads the model.
