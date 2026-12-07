@@ -156,6 +156,20 @@ pub struct InstalledModelView {
 
 pub type DownloadProgressCallback = Box<dyn Fn(u64, u64, f64) + Send + Sync + 'static>;
 
+/// Structured lifecycle events reported while downloading a local model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DownloadProgressEvent {
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        speed_mbps: f64,
+    },
+    Verifying,
+}
+
+pub type DownloadEventCallback =
+    Box<dyn FnMut(DownloadProgressEvent) -> anyhow::Result<()> + Send + 'static>;
+
 #[derive(Debug, Clone)]
 pub struct DownloadHandle {
     cancelled: Arc<tokio::sync::watch::Sender<bool>>,
@@ -366,7 +380,14 @@ async fn fetch_remote_registry() -> anyhow::Result<Vec<RegistryEntry>> {
 }
 
 async fn fetch_registry_from_url(url: &str) -> anyhow::Result<Vec<RegistryEntry>> {
-    let response = reqwest::get(url)
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|error| anyhow::anyhow!("failed to build HTTP client: {error}"))?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .map_err(|error| anyhow::anyhow!("failed to fetch remote model registry: {error}"))?;
 
@@ -410,9 +431,73 @@ pub async fn download_model(
     progress: Option<DownloadProgressCallback>,
     handle: Option<DownloadHandle>,
 ) -> anyhow::Result<()> {
+    let on_event = progress.map(|callback| -> DownloadEventCallback {
+        Box::new(move |event| {
+            if let DownloadProgressEvent::Progress {
+                downloaded_bytes,
+                total_bytes,
+                speed_mbps,
+            } = event
+            {
+                callback(downloaded_bytes, total_bytes.unwrap_or(0), speed_mbps);
+            }
+            Ok(())
+        })
+    });
+    download_model_with_events(url, dest_path, expected_sha256, on_event, handle).await
+}
+
+struct TempDownloadFile {
+    file: Option<fs::File>,
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempDownloadFile {
+    fn create(path: PathBuf) -> anyhow::Result<Self> {
+        let file = fs::File::create(&path)?;
+        Ok(Self {
+            file: Some(file),
+            path,
+            armed: true,
+        })
+    }
+
+    fn file_mut(&mut self) -> &mut fs::File {
+        self.file.as_mut().expect("temp file open until commit")
+    }
+
+    fn commit(mut self, dest_path: &Path) -> anyhow::Result<()> {
+        drop(self.file.take());
+        fs::rename(&self.path, dest_path)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempDownloadFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Like [`download_model`], but reports both chunk progress and checksum
+/// verification events through `on_event`.
+pub async fn download_model_with_events(
+    url: &str,
+    dest_path: &Path,
+    expected_sha256: Option<&str>,
+    mut on_event: Option<DownloadEventCallback>,
+    handle: Option<DownloadHandle>,
+) -> anyhow::Result<()> {
     let response = unless_cancelled(handle.as_ref(), reqwest::get(url))
         .await?
-        .map_err(|error| anyhow::anyhow!("failed to start model download: {error}"))?;
+        .map_err(|error| {
+            anyhow::anyhow!("failed to start model download: {}", error.without_url())
+        })?;
 
     let status = response.status();
     if !status.is_success() {
@@ -423,66 +508,63 @@ pub async fn download_model(
         fs::create_dir_all(parent)?;
     }
 
-    let total_bytes = response.content_length().unwrap_or(0);
+    let total_bytes = response.content_length();
     let temp_path = dest_path.with_extension("tmp");
-    let mut file = fs::File::create(&temp_path)?;
+    let mut temp_file = TempDownloadFile::create(temp_path)?;
     let mut downloaded_bytes = 0_u64;
     let started_at = Instant::now();
     let mut stream = response.bytes_stream();
     let expected_sha256 = expected_sha256.filter(|sha| !sha.is_empty());
     let mut hasher = expected_sha256.map(|_| Sha256::new());
 
-    let result = async {
-        while let Some(chunk) = unless_cancelled(handle.as_ref(), stream.next()).await? {
-            let chunk = chunk
-                .map_err(|error| anyhow::anyhow!("failed while downloading model: {error}"))?;
-            file.write_all(&chunk)?;
-            if let Some(hasher) = hasher.as_mut() {
-                hasher.update(&chunk);
-            }
-            downloaded_bytes += chunk.len() as u64;
-
-            if let Some(callback) = progress.as_ref() {
-                let elapsed = started_at.elapsed().as_secs_f64();
-                let speed_mbps = if elapsed > 0.0 {
-                    (downloaded_bytes as f64 / (1024.0 * 1024.0)) / elapsed
-                } else {
-                    0.0
-                };
-                callback(downloaded_bytes, total_bytes, speed_mbps);
-            }
+    while let Some(chunk) = unless_cancelled(handle.as_ref(), stream.next()).await? {
+        let chunk = chunk.map_err(|error| {
+            anyhow::anyhow!("failed while downloading model: {}", error.without_url())
+        })?;
+        if chunk.is_empty() {
+            continue;
         }
-
-        file.sync_all()?;
-        if let (Some(expected), Some(hasher)) = (expected_sha256, hasher) {
-            let actual = format!("{:x}", hasher.finalize());
-            if !actual.eq_ignore_ascii_case(expected) {
-                anyhow::bail!(
-                    "downloaded model checksum mismatch for {}: expected {}, got {}",
-                    dest_path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("model"),
-                    expected,
-                    actual
-                );
-            }
+        temp_file.file_mut().write_all(&chunk)?;
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(&chunk);
         }
-        Ok(())
-    }
-    .await;
+        downloaded_bytes += chunk.len() as u64;
 
-    drop(file);
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
+        if let Some(callback) = on_event.as_mut() {
+            let elapsed = started_at.elapsed().as_secs_f64();
+            let speed_mbps = if elapsed > 0.0 {
+                (downloaded_bytes as f64 / (1024.0 * 1024.0)) / elapsed
+            } else {
+                0.0
+            };
+            callback(DownloadProgressEvent::Progress {
+                downloaded_bytes,
+                total_bytes,
+                speed_mbps,
+            })?;
+        }
     }
 
-    if let Err(error) = fs::rename(&temp_path, dest_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error.into());
+    temp_file.file_mut().sync_all()?;
+    if let (Some(expected), Some(hasher)) = (expected_sha256, hasher) {
+        if let Some(callback) = on_event.as_mut() {
+            callback(DownloadProgressEvent::Verifying)?;
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            anyhow::bail!(
+                "downloaded model checksum mismatch for {}: expected {}, got {}",
+                dest_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("model"),
+                expected,
+                actual
+            );
+        }
     }
 
+    temp_file.commit(dest_path)?;
     Ok(())
 }
 
@@ -2000,5 +2082,60 @@ mod tests {
         assert!(!dest_path.exists());
         assert!(!dest_path.with_extension("tmp").exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn download_model_with_events_cleans_up_temp_on_callback_error_and_skips_verifying_without_sha(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Callback error (e.g. broken pipe) cleans up temp file cleanly.
+        let url = serve_two_chunks(
+            "200 OK",
+            "application/octet-stream",
+            vec![1_u8; 512],
+            vec![2_u8; 512],
+        );
+        let dest = dir.path().join("broken-pipe.bin");
+        let err = download_model_with_events(
+            &url,
+            &dest,
+            None,
+            Some(Box::new(|_| anyhow::bail!("broken pipe"))),
+            None,
+        )
+        .await
+        .expect_err("callback error must abort download");
+        assert!(err.to_string().contains("broken pipe"));
+        assert!(!dest.exists());
+        assert!(!dest.with_extension("tmp").exists());
+
+        // 2. Empty checksum (`Some("")`) skips Verifying and commits final file.
+        let url = serve_two_chunks(
+            "200 OK",
+            "application/octet-stream",
+            vec![3_u8; 256],
+            vec![4_u8; 256],
+        );
+        let dest = dir.path().join("no-sha.bin");
+        let saw_verifying = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_verifying_cb = Arc::clone(&saw_verifying);
+        download_model_with_events(
+            &url,
+            &dest,
+            Some(""),
+            Some(Box::new(move |event| {
+                if matches!(event, DownloadProgressEvent::Verifying) {
+                    saw_verifying_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            })),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!saw_verifying.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dest.exists());
+        assert!(!dest.with_extension("tmp").exists());
     }
 }
