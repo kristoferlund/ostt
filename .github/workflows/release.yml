@@ -454,6 +454,7 @@ jobs:
           sudo apt-get install -y \
             cuda-nvcc-${CUDA_VERSION} \
             cuda-cudart-dev-${CUDA_VERSION} \
+            cuda-nvml-dev-${CUDA_VERSION} \
             libcublas-dev-${CUDA_VERSION} \
             libcublas-${CUDA_VERSION}
           # /usr/local/cuda does exist here -- cuda-toolkit-<ver>-config-common
