@@ -38,7 +38,7 @@ fn main() {
     }
 }
 
-/// transcribe-cpp-sys 0.4.0 links the static ggml-cuda archive but, unlike its
+/// transcribe-cpp-sys links the static ggml-cuda archive but, unlike its
 /// Vulkan and ROCm backends, does not list the CUDA libraries that archive
 /// needs, so the final link fails with undefined cuda*/cublas*/cu* symbols.
 fn link_cuda_libraries() {
@@ -59,7 +59,7 @@ fn link_cuda_libraries() {
     for dir in ["lib64", "lib", "lib64/stubs", "lib/stubs"] {
         println!("cargo:rustc-link-search=native={root}/{dir}");
     }
-    for lib in ["cudart", "cublas", "cuda"] {
+    for lib in ["cudart", "cublas", "cublasLt", "cuda"] {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
 }

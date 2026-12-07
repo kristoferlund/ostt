@@ -394,7 +394,7 @@ jobs:
           - cuda_major: "13"
             cuda_apt_version: "13-0"
             variant: cuda13
-            expect_sass: "86 89 120 121"
+            expect_sass: "86 89 103 120 121"
             expect_ptx: "75 80 90"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -511,9 +511,9 @@ jobs:
           EXPECT_SASS: ${{ matrix.expect_sass }}
           EXPECT_PTX: ${{ matrix.expect_ptx }}
         run: |
-          needed="$(readelf -d target/dist/ostt | grep -oE 'lib(cublas|cudart)\.so\.[0-9]+' | sort -u | tr '\n' ' ')"
+          needed="$(readelf -d target/dist/ostt | grep -oE 'lib(cublas(Lt)?|cudart)\.so\.[0-9]+' | LC_ALL=C sort -u | tr '\n' ' ')"
           echo "needs: $needed"
-          test "$needed" = "libcublas.so.${{ matrix.cuda_major }} libcudart.so.${{ matrix.cuda_major }} "
+          test "$needed" = "libcublas.so.${{ matrix.cuda_major }} libcublasLt.so.${{ matrix.cuda_major }} libcudart.so.${{ matrix.cuda_major }} "
 
           python3 - <<'EOF'
           import collections, os, struct, subprocess, sys
