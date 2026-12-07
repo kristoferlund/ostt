@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 fixes a stack overflow on crafted JSON ([RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)) and unvalidated `RawValue` content ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html)). OSTT parses JSON from cloud providers, the local daemon and its own files.
+
 ## 0.0.38 - 2026-12-07
 
 ### Added
