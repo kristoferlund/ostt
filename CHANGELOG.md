@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Commands invoked with `--format json` or `--format jsonl` print structured JSON errors on stderr (`{"error": {"kind", "message", "causes"}}`) with stable `kind` values (`no_model_selected`, `model_not_found`, `model_not_downloaded`, `missing_api_key`, `audio_file_not_found`, `audio_device`, `provider_error`, `process_failed`, `invalid_arguments`, `other`), leaving human-mode stderr unchanged.
 - `ostt model list --format json` now includes full catalog metadata for every entry: `local`, `description`, `languages` (`["multi"]` for multilingual, or `null` if unknown), `size_mb`, `category`, `group_id` and `recommended_hardware` (`size_mb`, `category`, `group_id` and `recommended_hardware` are `null` for cloud and external models).
 - `ostt model local download <id> --format jsonl` streams structured progress events on stdout (`progress`, `verifying`, `done`) instead of the stderr progress line, throttled to at most ~10 progress events per second.
+- `ostt transcribe -` reads audio from stdin into a private temporary file in OSTT's runtime directory and deletes it after transcription. `--input-format s16le` (with optional `--sample-rate <HZ>`, default `16000`, mono; also accepted for raw PCM files) wraps raw signed 16-bit little-endian PCM into WAV, converts stdin/PCM inputs that are not 16 kHz mono 16-bit WAV via `ffmpeg` for local models, and works with `-p <ACTION>`, `--format json` and all output options.
+- `ostt transcribe <file>` with a local Whisper or Parakeet model now converts audio files in other formats (MP3, OGG, 48 kHz WAV, …) to 16 kHz mono WAV with `ffmpeg`, instead of failing with "Local transcription requires WAV audio".
 
 ### Fixed
 

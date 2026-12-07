@@ -6,7 +6,7 @@
 //! so every run that uses one must also watch [`EndSignals`] and stop the
 //! group itself before ostt ends.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// A child's process group. Tools often do their work in a child process,
@@ -60,6 +60,8 @@ fn between_runs() -> &'static Arc<AtomicBool> {
     })
 }
 
+static ACTIVE_GUARDS: AtomicUsize = AtomicUsize::new(0);
+
 /// The end signals, caught while a child runs so that ostt can stop the
 /// child's group and clean up before ending.
 pub(crate) struct EndSignals {
@@ -70,12 +72,14 @@ pub(crate) struct EndSignals {
 impl EndSignals {
     pub(crate) fn register() -> std::io::Result<Self> {
         let between_runs = between_runs();
-        // From here on, Drop restores the usual handling.
+        // From here on, Drop restores the usual handling when the last guard leaves.
+        if ACTIVE_GUARDS.fetch_add(1, Ordering::SeqCst) == 0 {
+            between_runs.store(false, Ordering::SeqCst);
+        }
         let mut signals = Self {
             ids: Vec::new(),
             pipes: Vec::new(),
         };
-        between_runs.store(false, Ordering::SeqCst);
         for signal in END_SIGNALS {
             let (read, write) = std::os::unix::net::UnixStream::pair()?;
             read.set_nonblocking(true)?;
@@ -107,14 +111,25 @@ impl Drop for EndSignals {
         for id in self.ids.drain(..) {
             signal_hook::low_level::unregister(id);
         }
-        between_runs().store(true, Ordering::SeqCst);
+        if ACTIVE_GUARDS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            between_runs().store(true, Ordering::SeqCst);
+        }
         // A signal that came after the last wait still ends ostt.
         for (signal, pipe) in &self.pipes {
             if pipe.try_read(&mut [0]).is_ok_and(|read| read > 0) {
+                crate::commands::transcribe::cleanup_active_temp_audio();
                 let _ = signal_hook::low_level::emulate_default_handler(*signal);
             }
         }
     }
+}
+
+/// Ends ostt as `signal` would have, after running `cleanup`.
+pub(crate) fn terminate_by_signal(signal: i32, cleanup: impl FnOnce()) -> ! {
+    cleanup();
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    // Only if the signal's usual action did not end ostt.
+    std::process::exit(128 + signal);
 }
 
 /// Ends ostt as `signal` would have, after killing `group` and running
@@ -122,8 +137,5 @@ impl Drop for EndSignals {
 pub(crate) fn end_by(signal: i32, group: &mut ChildGroup, cleanup: impl FnOnce()) -> ! {
     tracing::warn!("Signal {signal} while a child process ran; stopping it");
     group.kill();
-    cleanup();
-    let _ = signal_hook::low_level::emulate_default_handler(signal);
-    // Only if the signal's usual action did not end ostt.
-    std::process::exit(128 + signal);
+    terminate_by_signal(signal, cleanup)
 }

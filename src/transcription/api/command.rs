@@ -56,7 +56,9 @@ pub(super) async fn transcribe(
     #[cfg(unix)]
     let output = tokio::select! {
         output = run => output?,
-        signal = ending.recv() => end_by(signal, &mut group, || {}),
+        signal = ending.recv() => end_by(signal, &mut group, || {
+            crate::commands::transcribe::cleanup_active_temp_audio();
+        }),
     };
     #[cfg(not(unix))]
     let output = run.await?;

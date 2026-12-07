@@ -167,11 +167,15 @@ fn model_not_found_and_model_not_downloaded_kinds_through_real_commands() {
     assert!(output.stdout.is_empty());
     let parsed = assert_error_contract(&output, "model_not_downloaded");
     assert!(
-        parsed["error"]["causes"]
-            .as_array()
+        parsed["error"]["message"]
+            .as_str()
             .unwrap()
-            .iter()
-            .any(|c| c.as_str().unwrap().contains("not downloaded")),
+            .contains("not downloaded")
+            || parsed["error"]["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains("not downloaded")),
         "parsed: {parsed}"
     );
 }

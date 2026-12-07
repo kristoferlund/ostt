@@ -235,12 +235,20 @@ pub(crate) fn log_dir() -> Result<PathBuf, anyhow::Error> {
 
 /// Returns the per-user runtime directory for transient files.
 ///
-/// On Linux this follows XDG_RUNTIME_DIR. On platforms without XDG runtime
-/// directories, it falls back to the system temp directory with a per-user
-/// name; [`private_dir`] refuses it if another user created it first.
+/// On Linux this follows XDG_RUNTIME_DIR when it is set to a non-empty absolute
+/// path (per the XDG Base Directory Specification). Otherwise it falls back to
+/// the system temp directory with a per-user name; [`private_dir`] refuses it
+/// if another user created it first.
 pub(crate) fn runtime_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(xdg).join("ostt");
+    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+}
+
+fn runtime_dir_from(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(xdg) = xdg_runtime_dir {
+        let path = Path::new(xdg);
+        if !xdg.is_empty() && path.is_absolute() {
+            return path.join("ostt");
+        }
     }
 
     #[cfg(unix)]
@@ -317,5 +325,19 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         private_dir(&dir).unwrap();
         assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn runtime_dir_ignores_empty_or_relative_xdg_runtime_dir() {
+        use std::ffi::OsStr;
+
+        let fallback = runtime_dir_from(None);
+        assert!(fallback.is_absolute());
+        assert_eq!(runtime_dir_from(Some(OsStr::new(""))), fallback);
+        assert_eq!(runtime_dir_from(Some(OsStr::new("relative/dir"))), fallback);
+        assert_eq!(
+            runtime_dir_from(Some(OsStr::new("/run/user/1000"))),
+            PathBuf::from("/run/user/1000/ostt")
+        );
     }
 }
