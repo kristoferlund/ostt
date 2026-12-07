@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.0.38 - 2026-12-07
+
 ### Added
 
 - `ostt transcribe`, `ostt retry` and `ostt record` accept `--format json` and print a JSON object with `text`, `raw_text`, `model`, `provider`, `model_id`, `history_id`, `process` (`null` or `{action, status, error}`) and `timing` (`{transcription_ms, process_ms}`). With `-c`, `--paste` or `-o`, the text is still delivered there and the JSON is printed on stdout. Combining `--format json` with the interactive action picker (`-p` without an action) exits with status 2.
@@ -16,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt transcribe -` reads audio from stdin into a private temporary file in OSTT's runtime directory and deletes it after transcription. `--input-format s16le` (with optional `--sample-rate <HZ>`, default `16000`, mono; also accepted for raw PCM files) wraps raw signed 16-bit little-endian PCM into WAV, converts stdin/PCM inputs that are not 16 kHz mono 16-bit WAV for local models, and works with `-p <ACTION>`, `--format json` and all output options.
 - `ostt transcribe <file>` with a local model now converts audio files in other formats (MP3, OGG, 48 kHz WAV, …) to 16 kHz mono WAV, instead of failing with "Local transcription requires WAV audio".
 - `ostt transcribe - --stream --format jsonl` streams 16 kHz mono `s16le` PCM from stdin through a streaming-capable local model (using the running local daemon when it holds the model, in-process otherwise) and prints flushed JSONL events on stdout: `partial` (`committed`, `tentative`: cumulative, de-duplicated raw snapshots that a slow reader may skip) and one `final` (the structured transcription result plus `event`, with `transcription_ms` measured from the end of audio). The audio ends at EOF or the first SIGINT/SIGTERM/SIGHUP while audio arrives, after which the final is still printed and saved; a second signal, or one while the stream opens, before any audio or while the final is made, aborts. Processing actions (`-p <ACTION>`) and `[text.replace]` apply to the final text only; `final` is not printed when explicit `-o`/`-c`/`--paste` delivery fails. Models without streaming support fail with `streaming_not_supported`. The local daemon refuses work that would wait behind a stream, and a stream while its model is busy, with `daemon_busy` instead of queueing, and ends a stream that sends no audio for 30 seconds.
-- Added local `moonshine` (Moonshine / Moonshine Streaming) and `voxtral` (Voxtral Realtime) providers backed by `transcribe.cpp`, supporting both batch and streaming transcription.
-- Organized the `ostt model` TUI into three tabs (`Local`, `Local Streaming`, `Cloud`) using `ratcn` tabs (`←`/`→` or click to switch), and added a confirmation dialog offering to start the local daemon when activating a streaming model while the daemon is off.
+- Local `moonshine` (Moonshine / Moonshine Streaming) and `voxtral` (Voxtral Realtime) providers, backed by `transcribe.cpp`, for both batch and streaming transcription.
+- The `ostt model` TUI has three tabs, `Local`, `Local Streaming` and `Cloud` (`←`/`→` or click to switch). Activating a streaming model while the local daemon is off offers to start it.
 
 ### Changed
 
