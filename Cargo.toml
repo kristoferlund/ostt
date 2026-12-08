@@ -1,6 +1,6 @@
 [package]
 name = "ostt"
-version = "0.0.39"
+version = "0.0.40"
 edition = "2021"
 rust-version = "1.89"
 description = "Open Speech-to-Text recording tool with real-time volume metering and transcription"
