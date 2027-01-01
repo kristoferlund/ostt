@@ -151,15 +151,19 @@ pub(crate) fn migrate_keywords_file(config_dir: &Path) -> Result<()> {
             .collect(),
     );
     let manager = KeywordsManager::new(config_dir)?;
-    if manager.load_keywords()?.is_empty() {
-        manager.save_keywords(&legacy)?;
-        tracing::info!(
-            "Moved {} keyword(s) from keywords.txt into [transcription].keywords in ostt.toml",
-            legacy.len()
-        );
-    } else if !legacy.is_empty() {
-        tracing::warn!("Ignoring keywords.txt: ostt.toml already has [transcription].keywords");
-    }
+    // In one step, so a keyword another ostt process adds meanwhile is kept.
+    manager.edit_keywords(|keywords| {
+        if keywords.is_empty() {
+            tracing::info!(
+                "Moving {} keyword(s) from keywords.txt into [transcription].keywords in ostt.toml",
+                legacy.len()
+            );
+            *keywords = legacy;
+        } else if !legacy.is_empty() {
+            tracing::warn!("Ignoring keywords.txt: ostt.toml already has [transcription].keywords");
+        }
+        Ok(())
+    })?;
     fs::rename(&legacy_path, config_dir.join("keywords.txt.migrated"))?;
     Ok(())
 }
