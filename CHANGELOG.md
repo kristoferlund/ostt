@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `output_format = "flac"` saves recordings from microphones above 96 kHz, at 96 kHz, instead of failing.
 - Changes to keywords, the selected model and API keys made by several `ostt` processes at the same time are all kept.
 - `ostt keyword add` and `remove` ignore spaces around a word, as the saved list does, so they no longer add a duplicate or fail to find it.
+- Adding or removing a keyword keeps the comments and layout of the `keywords` list in `ostt.toml`.
 
 ## 0.0.40 - 2026-12-08
 
