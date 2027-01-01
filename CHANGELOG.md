@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving a recording as Ogg Opus, the default for cloud models since 0.0.38, no longer crashes and loses the recording at some lengths.
+
 ## 0.0.40 - 2026-12-08
 
 ### Added
