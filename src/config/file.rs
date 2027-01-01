@@ -416,9 +416,8 @@ struct ProcessActionConfig {
     details: ActionDetails,
 }
 
-/// An action as it is written in `[process.actions.<id>]`.
 #[derive(Serialize)]
-pub struct ProcessActionConfigRef<'a> {
+struct ProcessActionConfigRef<'a> {
     /// Human-readable display name (shown in action picker)
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -528,7 +527,16 @@ impl Serialize for ProcessConfig {
         let actions = self
             .actions
             .iter()
-            .map(|action| (action.id.clone(), action.definition()))
+            .map(|action| {
+                (
+                    action.id.clone(),
+                    ProcessActionConfigRef {
+                        name: action.name.as_str(),
+                        description: action.description.as_deref(),
+                        details: &action.details,
+                    },
+                )
+            })
             .collect();
 
         RawProcessConfig {
@@ -563,6 +571,24 @@ pub fn add_process_action(id: &str, definition: &str, replace: bool) -> anyhow::
         }
         Ok(())
     })
+}
+
+/// The action `id` as JSON, which [`add_process_action`] reads. It comes from
+/// the file, as a loaded action has the defaults of `[process]` filled in.
+pub fn show_process_action(id: &str) -> anyhow::Result<Option<String>> {
+    let config: toml::Table = fs::read_to_string(get_config_path()?)?.parse()?;
+    let Some(action) = config
+        .get("process")
+        .and_then(|process| process.get("actions"))
+        .and_then(|actions| actions.get(id))
+    else {
+        return Ok(None);
+    };
+    let action: ProcessActionConfig = action
+        .clone()
+        .try_into()
+        .with_context(|| format!("Process action '{id}' is not valid"))?;
+    Ok(Some(serde_json::to_string_pretty(&action)?))
 }
 
 /// `ostt process <ID>` must run the action, not mean something else.
@@ -608,15 +634,6 @@ fn parse_action_definition(definition: &str) -> anyhow::Result<toml_edit::Table>
 }
 
 impl ProcessAction {
-    /// The action as it is written in the config.
-    pub fn definition(&self) -> ProcessActionConfigRef<'_> {
-        ProcessActionConfigRef {
-            name: self.name.as_str(),
-            description: self.description.as_deref(),
-            details: &self.details,
-        }
-    }
-
     /// Validates this action's configuration.
     ///
     /// Returns an error if an AI action has an empty `inputs` list.

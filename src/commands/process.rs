@@ -215,17 +215,11 @@ pub fn handle_process_add(
     config::add_process_action(id, &definition, replace)
 }
 
-pub fn handle_process_show(
-    config_data: &config::OsttConfig,
-    id: &str,
-) -> Result<(), anyhow::Error> {
-    let action = config_data.process.get_action(id).ok_or_else(|| {
+pub fn handle_process_show(id: &str) -> Result<(), anyhow::Error> {
+    let action = config::show_process_action(id)?.ok_or_else(|| {
         anyhow::anyhow!("Unknown action '{id}'. Use 'ostt process list' to see available actions.")
     })?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&action.definition()).context("Could not print the action")?
-    );
+    println!("{action}");
     Ok(())
 }
 

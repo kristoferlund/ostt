@@ -217,6 +217,9 @@ pub(crate) fn set_process_action(
         // Anew, as its key is still laid out as a table header.
         definition.insert("inputs", inputs);
     }
+    // Comments after the last table are the document's, and would end up below
+    // the new one, as if they were its own.
+    let trailing = doc.trailing().as_str().unwrap_or_default().to_string();
     let actions = table_mut(doc, "process", true)?
         .entry("actions")
         .or_insert_with(|| {
@@ -230,30 +233,40 @@ pub(crate) fn set_process_action(
         anyhow::bail!("Process action '{id}' already exists. Use --replace to change it.");
     }
     let Some(existing) = actions.get_mut(id).and_then(Item::as_table_mut) else {
+        let newline = if trailing.is_empty() || trailing.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        definition
+            .decor_mut()
+            .set_prefix(format!("{trailing}{newline}"));
+        definition.set_position(usize::MAX);
         actions.insert(id, Item::Table(definition));
+        doc.set_trailing("");
         return Ok(());
     };
     existing.retain(|key, _| definition.contains_key(key));
     for (key, item) in definition {
-        let Ok(new) = item.into_value() else {
-            continue;
-        };
         let same = existing
             .get(&key)
-            .and_then(Item::as_value)
-            .is_some_and(|old| plain_value(old) == plain_value(&new));
-        if !same {
+            .is_some_and(|old| plain_item(old) == plain_item(&item));
+        if same {
+            continue;
+        }
+        if let Ok(new) = item.into_value() {
             set_value(existing, &key, new);
         }
     }
     Ok(())
 }
 
-/// The value without its formatting, to compare.
-fn plain_value(value: &Value) -> Option<toml::Table> {
-    format!("value = {}", value.clone().decorated("", ""))
-        .parse()
-        .ok()
+/// The item without its formatting, to compare: `[[x.inputs]]` tables hold the
+/// same as an `inputs` array.
+fn plain_item(item: &Item) -> Option<toml::Table> {
+    let mut table = Table::new();
+    table.insert("item", item.clone());
+    DocumentMut::from(table).to_string().parse().ok()
 }
 
 fn one_per_line(array: &mut Array) {

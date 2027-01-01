@@ -172,6 +172,55 @@ fn replacing_an_action_changes_only_what_differs() {
     );
 }
 
+/// The same action, laid out and commented in another way, is the same action.
+#[test]
+fn replacing_an_action_by_itself_keeps_its_layout() {
+    let inputs = CLEAN.find("inputs = [").unwrap();
+    let env = TestEnv::new(&format!(
+        "[audio]\ndevice = \"default\"\n\n[process.actions.clean]{}\n# the system prompt\n[[process.actions.clean.inputs]]\n\
+         role = \"system\" # tuned for weeks\ncontent = \"Clean it.\"\n\n\
+         [[process.actions.clean.inputs]]\nrole = \"user\"\nsource = \"transcription\"\n",
+        &CLEAN[..inputs]
+    ));
+    let before = env.text();
+    let shown = env.show("clean").to_string();
+    env.add(&["clean", "--replace"], &shown);
+    assert_eq!(env.text(), before);
+    env.add(&["clean", "--replace"], &shown.replace("haiku", "sonnet"));
+    assert_eq!(env.text(), before.replace("haiku", "sonnet"));
+}
+
+/// Otherwise replacing it would pin what it now follows.
+#[test]
+fn an_action_is_shown_without_the_defaults_it_follows() {
+    let env =
+        TestEnv::new("[audio]\ndevice = \"default\"\n\n[process]\ndefault_tool = \"claude-code\"\ndefault_model = \"haiku\"\n");
+    env.add(
+        &["clean"],
+        &CLEAN.replace("tool = \"claude-code\"\nmodel = \"haiku\"\n", ""),
+    );
+    let shown = env.show("clean");
+    assert!(
+        shown.get("tool").is_none() && shown.get("model").is_none(),
+        "{shown}"
+    );
+}
+
+/// Uncommented, a setting must still be in the table it was written under.
+#[test]
+fn comments_at_the_end_stay_with_their_table() {
+    for end in ["# height = 30", "# height = 30\n"] {
+        let env = TestEnv::new(&format!("{CONFIG}{end}"));
+        env.add(&["clean"], CLEAN);
+        let text = env.text();
+        assert!(
+            text.contains("width = 90\n# height = 30\n\n[process.actions.clean]\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("\n]\n"), "{text}");
+    }
+}
+
 #[test]
 fn an_action_that_would_not_work_is_refused() {
     let env = TestEnv::new(CONFIG);

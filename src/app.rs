@@ -1460,7 +1460,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
         Some(Commands::Process {
             command: Some(ProcessCommand::Show { id }),
             ..
-        }) => commands::process::handle_process_show(&config_data, &id)?,
+        }) => commands::process::handle_process_show(&id)?,
         Some(Commands::Process {
             index_or_action,
             action,
