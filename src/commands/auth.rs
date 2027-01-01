@@ -16,6 +16,17 @@ fn ignore_ctrl_c() -> std::io::Result<()> {
     .map(drop)
 }
 
+/// The error for a prompt that got no answer. Only the user cancelling it is a
+/// cancellation, which ends quietly; without a terminal to ask in nothing was
+/// done, and a script must be told so.
+fn prompt_error(what: &str, error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        anyhow::anyhow!("{what} cancelled: {error}")
+    } else {
+        anyhow::Error::new(error).context(format!("{what} needs a terminal"))
+    }
+}
+
 /// Handles cloud provider API key management.
 pub async fn handle_auth() -> Result<(), anyhow::Error> {
     handle_auth_login(None).await
@@ -47,12 +58,12 @@ pub async fn handle_auth_login(provider_id: Option<String>) -> Result<(), anyhow
         password(&api_key_prompt)
             .allow_empty()
             .interact()
-            .map_err(|e| anyhow::anyhow!("API key input cancelled: {e}"))?
+            .map_err(|e| prompt_error("API key input", e))?
     } else {
         let api_key_prompt = format!("Enter API key for {}:", selected_provider.name());
         password(&api_key_prompt)
             .interact()
-            .map_err(|e| anyhow::anyhow!("API key input cancelled: {e}"))?
+            .map_err(|e| prompt_error("API key input", e))?
     };
 
     let api_key_to_save = if api_key.is_empty() {
@@ -106,7 +117,7 @@ pub async fn handle_logout(
         selected_provider.name()
     ))
     .interact()
-    .map_err(|e| anyhow::anyhow!("Confirmation cancelled: {e}"))?;
+    .map_err(|e| prompt_error("Confirmation", e))?;
 
     if !confirmed {
         outro("Logout cancelled.")?;
@@ -168,7 +179,7 @@ fn select_provider(
     }
     let selected_idx: usize = select_prompt
         .interact()
-        .map_err(|e| anyhow::anyhow!("Selection cancelled: {e}"))?;
+        .map_err(|e| prompt_error("Selection", e))?;
 
     Ok(providers[selected_idx].clone())
 }
@@ -278,6 +289,19 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// `app::run` ends quietly with exit 0 on an error that says "cancelled" or
+    /// "interrupted".
+    #[test]
+    fn only_a_prompt_the_user_cancelled_counts_as_cancelled() {
+        use std::io::ErrorKind;
+        let error = |kind: ErrorKind| prompt_error("Confirmation", kind.into()).to_string();
+        assert!(error(ErrorKind::Interrupted).contains("cancelled"));
+        assert_eq!(
+            error(ErrorKind::NotConnected),
+            "Confirmation needs a terminal"
+        );
     }
 
     #[test]
