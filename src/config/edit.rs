@@ -10,7 +10,9 @@ use anyhow::Context;
 use indexmap::IndexMap;
 use toml_edit::{value, Array, DocumentMut, Item, Table, Value};
 
-/// Applies `edit` to the config file and writes the result back.
+/// Applies `edit` to the config file and writes the result back. Other ostt
+/// processes wait their turn, so `edit` must take what it changes from the
+/// document, or read it itself, not from an earlier load.
 pub(crate) fn edit_config_file(
     edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -22,6 +24,7 @@ pub(crate) fn edit_config_file_at(
     path: &Path,
     edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let _lock = crate::app_dirs::lock_for_edit(path);
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -31,7 +34,10 @@ pub(crate) fn edit_config_file_at(
         .parse()
         .with_context(|| format!("{} is not valid TOML", path.display()))?;
     edit(&mut doc)?;
-    crate::app_dirs::write_private_preserving_symlink(path, doc.to_string().as_bytes())?;
+    let edited = doc.to_string();
+    if edited != content {
+        crate::app_dirs::write_private_preserving_symlink(path, edited.as_bytes())?;
+    }
     Ok(())
 }
 

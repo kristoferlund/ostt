@@ -16,8 +16,15 @@ pub fn run_setup() -> anyhow::Result<()> {
     let config_dir = crate::app_dirs::config_dir();
     crate::app_dirs::private_dir(&config_dir)?;
 
+    // Another ostt process may have created the config meanwhile, and already
+    // saved a change to it.
+    let config_path = config_dir.join("ostt.toml");
+    let _lock = crate::app_dirs::lock_for_edit(&config_path);
+    if config_path.exists() {
+        return Ok(());
+    }
     // The config can come to hold API keys and keywords.
-    crate::app_dirs::write_private(&config_dir.join("ostt.toml"), DEFAULT_CONFIG.as_bytes())?;
+    crate::app_dirs::write_private(&config_path, DEFAULT_CONFIG.as_bytes())?;
 
     Ok(())
 }

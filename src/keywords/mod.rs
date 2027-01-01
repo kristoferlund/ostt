@@ -74,6 +74,24 @@ impl KeywordsManager {
             crate::config::edit::set_keywords(doc, keywords)
         })
     }
+
+    /// Applies `change` to the saved list, with no other ostt process changing
+    /// the config in between.
+    pub(crate) fn edit_keywords(
+        &self,
+        change: impl FnOnce(&mut Vec<String>) -> Result<()>,
+    ) -> Result<()> {
+        crate::config::edit::edit_config_file_at(&self.config_path, |doc| {
+            let saved = self.load_keywords()?;
+            let mut keywords = saved.clone();
+            change(&mut keywords)?;
+            if keywords != saved {
+                crate::config::edit::set_keywords(doc, &keywords)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Adds a new keyword to the list.
     ///
     /// # Arguments
@@ -82,28 +100,29 @@ impl KeywordsManager {
     /// # Errors
     /// - If loading or saving fails
     pub fn add_keyword(&mut self, keyword: String) -> Result<()> {
-        let mut keywords = self.load_keywords()?;
-        if !keywords.contains(&keyword) {
-            keywords.push(keyword);
-            self.save_keywords(&keywords)?;
-        }
-        Ok(())
+        self.edit_keywords(|keywords| {
+            if !keywords.contains(&keyword) {
+                keywords.push(keyword);
+            }
+            Ok(())
+        })
     }
 
-    /// Removes a keyword from the list.
+    /// Removes a keyword from the list, if it is still there.
     ///
     /// # Arguments
-    /// * `index` - Index of the keyword to remove
+    /// * `keyword` - The keyword to remove; by name, as its index can have
+    ///   changed since the caller read the list
     ///
     /// # Errors
     /// - If loading or saving fails
-    pub fn remove_keyword(&mut self, index: usize) -> Result<()> {
-        let mut keywords = self.load_keywords()?;
-        if index < keywords.len() {
-            keywords.remove(index);
-            self.save_keywords(&keywords)?;
-        }
-        Ok(())
+    pub fn remove_keyword(&mut self, keyword: &str) -> Result<()> {
+        self.edit_keywords(|keywords| {
+            if let Some(index) = keywords.iter().position(|saved| saved == keyword) {
+                keywords.remove(index);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -172,6 +191,28 @@ mod tests {
             // The full config loader sees the same keywords.
             let config: crate::config::OsttConfig = toml::from_str(&content).unwrap();
             assert_eq!(config.transcription.keywords, ["OSTT", "Rödeby"]);
+        });
+    }
+
+    /// Scripts and the keywords screen can change the list at the same time.
+    /// Each change used to start from the list it had read earlier, so the
+    /// last one to save dropped the others' words.
+    #[test]
+    fn keywords_added_at_the_same_time_are_all_kept() {
+        with_config_dir(|dir| {
+            fs::write(dir.join("ostt.toml"), CONFIG).unwrap();
+            std::thread::scope(|scope| {
+                for thread in 0..4 {
+                    scope.spawn(move || {
+                        let mut manager = KeywordsManager::new(dir).unwrap();
+                        for word in 0..10 {
+                            manager.add_keyword(format!("{thread}-{word}")).unwrap();
+                        }
+                    });
+                }
+            });
+            let keywords = KeywordsManager::new(dir).unwrap().load_keywords().unwrap();
+            assert_eq!(keywords.len(), 40, "{keywords:?}");
         });
     }
 

@@ -36,6 +36,7 @@ fn get_secrets_dir() -> anyhow::Result<PathBuf> {
 pub fn save_api_key(provider_id: &str, api_key: &str) -> anyhow::Result<()> {
     let secrets_dir = get_secrets_dir()?;
     let credentials_file = secrets_dir.join("credentials");
+    let _lock = crate::app_dirs::lock_for_edit(&credentials_file);
 
     let mut credentials: HashMap<String, String> = if credentials_file.exists() {
         load_credentials(&credentials_file)?
@@ -104,6 +105,7 @@ pub fn clear_api_key(provider_id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let _lock = crate::app_dirs::lock_for_edit(&credentials_file);
     let mut credentials = load_credentials(&credentials_file)?;
 
     if credentials.remove(provider_id).is_some() {

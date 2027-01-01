@@ -324,6 +324,24 @@ mod tests {
     }
 
     #[test]
+    fn api_keys_saved_at_the_same_time_are_all_kept() {
+        let _guard = test_env_lock();
+        let _home = TestHome::new();
+
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    for key in 0..10 {
+                        config::save_api_key(&format!("p{thread}-{key}"), "sk").expect("save");
+                    }
+                });
+            }
+        });
+        let saved = config::get_authorized_providers().expect("list providers");
+        assert_eq!(saved.len(), 40, "{saved:?}");
+    }
+
+    #[test]
     fn logout_clears_selected_model_only_for_matching_provider() {
         let _guard = test_env_lock();
         let _home = TestHome::new();

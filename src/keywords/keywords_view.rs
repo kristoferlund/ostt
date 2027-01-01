@@ -95,8 +95,8 @@ fn update(state: &mut State, manager: &mut KeywordsManager, msg: Msg) -> Result<
             state.close_form();
         }
         Msg::Delete => {
-            if let Some(index) = state.selected {
-                manager.remove_keyword(index)?;
+            if let Some(keyword) = state.selected.and_then(|index| state.keywords.get(index)) {
+                manager.remove_keyword(keyword)?;
                 state.keywords = manager.load_keywords()?;
             }
         }

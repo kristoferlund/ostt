@@ -67,6 +67,21 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Waits until no other ostt process is changing `path`, then keeps others
+/// waiting until the returned lock is dropped. Hold it from reading the file
+/// until its replacement is saved, or a change saved in between is lost.
+///
+/// The lock is on the directory, as saving replaces the file itself. Some
+/// network file systems cannot lock a directory; the change is then made
+/// without a lock rather than refused.
+#[must_use = "the lock ends when this is dropped"]
+pub(crate) fn lock_for_edit(path: &Path) -> Option<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let lock = std::fs::File::open(dir).and_then(|dir| dir.lock().map(|()| dir));
+    lock.inspect_err(|err| tracing::warn!("Could not lock {}: {err}", dir.display()))
+        .ok()
+}
+
 /// Writes `path` readable only by its owner: the content goes to a new 0600
 /// file beside it, which then replaces it in one rename. It is never readable
 /// by others whatever the umask, and someone who opened an older, readable
