@@ -15,6 +15,9 @@ pub(crate) const DEFAULT_OUTPUT_FORMAT: &str = "libopus -b:a 24k -ar 16000";
 const DEFAULT_OPUS_BITRATE: u32 = 24_000;
 const DEFAULT_OPUS_RATE: u32 = 16_000;
 
+/// The highest rate the FLAC encoder (flacenc) accepts.
+const MAX_FLAC_RATE: u32 = 96_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeCodec {
     Wav,
@@ -42,7 +45,8 @@ impl NativeFormat {
                 .into_iter()
                 .find(|&opus_rate| opus_rate >= rate)
                 .unwrap_or(48_000),
-            NativeCodec::Wav | NativeCodec::Flac => rate,
+            NativeCodec::Flac => rate.min(MAX_FLAC_RATE),
+            NativeCodec::Wav => rate,
         }
     }
 
@@ -359,6 +363,26 @@ mod tests {
             bitrate: 24_000,
         };
         assert_eq!(wav.encode_rate(44_100), 44_100);
+    }
+
+    /// Studio interfaces record at up to 192 kHz, and a recording that fails
+    /// to encode is lost.
+    #[test]
+    fn flac_saves_recordings_above_its_highest_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        for output_format in ["flac", "flac -ar 192000"] {
+            let EncodePlan::Native(format) = EncodePlan::resolve(output_format, || true) else {
+                panic!("{output_format} should not need ffmpeg");
+            };
+            crate::audio::encode_native(&path, &[0; 19_200], 192_000, &format).unwrap();
+            let decoded = crate::audio::decode::decode_file_to_mono(&path, 96_000).unwrap();
+            assert_eq!(decoded.len(), 9_600, "{output_format}");
+        }
+        let EncodePlan::Native(flac) = EncodePlan::resolve("flac", || true) else {
+            unreachable!()
+        };
+        assert_eq!(flac.encode_rate(48_000), 48_000);
     }
 
     #[test]

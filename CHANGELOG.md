@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Saving a recording as Ogg Opus, the default for cloud models since 0.0.38, no longer crashes and loses the recording at some lengths.
+- `output_format = "flac"` saves recordings from microphones above 96 kHz, at 96 kHz, instead of failing.
 
 ## 0.0.40 - 2026-12-08
 
