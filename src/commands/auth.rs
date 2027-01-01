@@ -88,10 +88,7 @@ pub async fn handle_auth_login(provider_id: Option<String>) -> Result<(), anyhow
     Ok(())
 }
 
-pub async fn handle_logout(
-    config_data: &config::OsttConfig,
-    provider_id: Option<String>,
-) -> Result<(), anyhow::Error> {
+pub async fn handle_logout(provider_id: Option<String>) -> Result<(), anyhow::Error> {
     tracing::info!("=== ostt Logout ===");
 
     ignore_ctrl_c()?;
@@ -126,7 +123,7 @@ pub async fn handle_logout(
 
     config::clear_api_key(selected_provider.id())?;
     let cleared_selection =
-        clear_selected_model_if_provider_matches(config_data, selected_provider.id())?;
+        config::clear_selected_model_if(|selected| selected.provider_id == selected_provider.id())?;
 
     if cleared_selection {
         outro("Credential removed. Active model cleared; run `ostt model` to choose a model.")?;
@@ -211,20 +208,6 @@ fn authorized_cloud_providers(
         .into_iter()
         .filter(|provider| authorized.contains(provider.id()))
         .collect()
-}
-
-fn clear_selected_model_if_provider_matches(
-    config_data: &config::OsttConfig,
-    provider_id: &str,
-) -> anyhow::Result<bool> {
-    if config_data.transcription.provider.as_deref() == Some(provider_id)
-        && config_data.transcription.model.is_some()
-    {
-        config::clear_selected_model()?;
-        return Ok(true);
-    }
-
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -374,17 +357,16 @@ mod tests {
 
         config::save_selected_model("openai", "whisper-1").expect("save selected model");
 
-        let config_data = config::OsttConfig::load().expect("load config");
-        assert!(
-            !clear_selected_model_if_provider_matches(&config_data, "groq").expect("clear groq")
-        );
+        let log_out = |provider: &str| {
+            config::clear_selected_model_if(|selected| selected.provider_id == provider)
+                .expect("clear selection")
+        };
+        assert!(!log_out("groq"));
         assert!(config::get_selected_model_entry()
             .expect("load selected model")
             .is_some());
 
-        assert!(
-            clear_selected_model_if_provider_matches(&config_data, "openai").expect("clear openai")
-        );
+        assert!(log_out("openai"));
         assert!(config::get_selected_model_entry()
             .expect("load selected model")
             .is_none());

@@ -79,6 +79,23 @@ pub fn clear_selected_model() -> anyhow::Result<()> {
     save_transcription_selection(None, None)
 }
 
+/// Clears the selected model if `is_gone` says so of it, and returns whether it
+/// did. The model is read and cleared in one step, so one that another ostt
+/// process selects meanwhile is kept.
+pub(crate) fn clear_selected_model_if(
+    is_gone: impl FnOnce(&SelectedModel) -> bool,
+) -> anyhow::Result<bool> {
+    let mut cleared = false;
+    crate::config::edit::edit_config_file(|doc| {
+        if get_selected_model_entry()?.is_some_and(|selected| is_gone(&selected)) {
+            crate::config::edit::set_selected_model(doc, None)?;
+            cleared = true;
+        }
+        Ok(())
+    })?;
+    Ok(cleared)
+}
+
 pub fn get_selected_model_entry() -> anyhow::Result<Option<SelectedModel>> {
     let config = match OsttConfig::load() {
         Ok(c) => c,

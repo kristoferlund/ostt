@@ -1292,9 +1292,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 AuthCommand::Login { provider } => {
                     commands::auth::handle_auth_login(provider).await
                 }
-                AuthCommand::Logout { provider } => {
-                    commands::auth::handle_logout(&config_data, provider).await
-                }
+                AuthCommand::Logout { provider } => commands::auth::handle_logout(provider).await,
                 AuthCommand::List { format } => commands::auth::handle_auth_list(format.is_json()),
                 AuthCommand::Status => commands::auth::handle_auth_status(),
             };
