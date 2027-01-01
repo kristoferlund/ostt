@@ -69,15 +69,15 @@ const VERSION: &str = env!("OSTT_VERSION");
     after_help = "CONFIGURATION:\n    Config file:        ~/.config/ostt/ostt.toml\n    Logs:               ~/.local/state/ostt/ostt.log.*\n\nRun 'ostt <command> --help' for command options and examples.\nDocs: https://ostt.ai"
 )]
 struct Cli {
-    /// Copy transcription to clipboard instead of stdout (record default command)
+    /// Copy transcription to clipboard instead of stdout
     #[arg(short, long)]
     clipboard: bool,
 
-    /// Paste transcription into the focused app (record default command)
+    /// Paste transcription into the focused app
     #[arg(long)]
     paste: bool,
 
-    /// Write transcription to file instead of stdout (record default command)
+    /// Write transcription to file instead of stdout
     #[arg(short, long, value_name = "FILE", value_hint = ValueHint::FilePath)]
     output: Option<String>,
 
@@ -707,6 +707,43 @@ fn check_top_level_attach(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Gives `retry`, `transcribe` and `process` the output and processing flags
+/// written before them, as `record` and `--model` already work. A flag after
+/// the subcommand wins over the same one before it.
+fn merge_top_level_flags(cli: &mut Cli) {
+    let (clipboard, paste, output) = match &mut cli.command {
+        Some(
+            Commands::Retry {
+                clipboard,
+                paste,
+                output,
+                process,
+                ..
+            }
+            | Commands::Transcribe {
+                clipboard,
+                paste,
+                output,
+                process,
+                ..
+            },
+        ) => {
+            *process = process.take().or(cli.process.take());
+            (clipboard, paste, output)
+        }
+        Some(Commands::Process {
+            clipboard,
+            paste,
+            output,
+            ..
+        }) => (clipboard, paste, output),
+        _ => return,
+    };
+    *clipboard |= cli.clipboard;
+    *paste |= cli.paste;
+    *output = output.take().or(cli.output.take());
+}
+
 /// Reconstructs the argument list forwarded to the spawned `ostt` instance by
 /// `ostt launch`. Top-level flags are consumed by clap before reaching `Launch`'s
 /// `args`, so they are re-injected here.
@@ -771,13 +808,26 @@ fn validate_cli_inner(cli: &Cli, validate_launch: bool) -> Result<(), clap::Erro
         ));
     }
 
+    if cli.process.is_some()
+        && matches!(&cli.command, Some(Commands::Process { index_or_action, .. })
+            if index_or_action.as_deref() != Some("list"))
+    {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "'ostt process' takes the action without -p, e.g. 'ostt process 1 clean'.",
+        ));
+    }
+
     if let Some(Commands::Launch { args }) = &cli.command {
         if validate_launch {
             let full_args = build_launch_args(cli, args);
             match Cli::try_parse_from(
                 std::iter::once("ostt").chain(full_args.iter().map(String::as_str)),
             ) {
-                Ok(launched) => return validate_cli_inner(&launched, false),
+                Ok(mut launched) => {
+                    merge_top_level_flags(&mut launched);
+                    return validate_cli_inner(&launched, false);
+                }
                 Err(err) if err.exit_code() != 0 => return Err(err),
                 Err(_) => return Ok(()),
             }
@@ -1053,7 +1103,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
         return helper(&config_data);
     }
 
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             if err.exit_code() != 0 && raw_args_request_json(env::args_os()) {
@@ -1063,6 +1113,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             err.exit();
         }
     };
+    merge_top_level_flags(&mut cli);
     crate::error::set_json_errors(cli_uses_json(&cli));
     if let Err(err) = validate_cli(&cli) {
         if crate::error::json_errors_enabled() {
@@ -2008,6 +2059,89 @@ mod tests {
         fs::write(&text, b"text").unwrap();
         let err = parse_error(&["ostt", "-p", "ctx", "--attach", text.to_str().unwrap()]);
         assert!(err.contains("Unsupported attachment type"), "got: {err}");
+    }
+
+    fn merged(args: &[&str]) -> Cli {
+        let mut cli = Cli::try_parse_from(args).expect("parse cli");
+        merge_top_level_flags(&mut cli);
+        cli
+    }
+
+    /// `ostt -o out.txt transcribe a.wav` used to drop the -o and exit 0.
+    #[test]
+    fn output_and_process_flags_work_before_the_subcommand() {
+        for command in [&["transcribe", "a.wav"][..], &["retry"]] {
+            let cli = merged(&[&["ostt", "-c", "--paste", "-o", "f", "-p", "x"], command].concat());
+            let Some(
+                Commands::Transcribe {
+                    clipboard,
+                    paste,
+                    output,
+                    process,
+                    ..
+                }
+                | Commands::Retry {
+                    clipboard,
+                    paste,
+                    output,
+                    process,
+                    ..
+                },
+            ) = cli.command
+            else {
+                panic!("expected {command:?}");
+            };
+            assert!(clipboard && paste);
+            assert_eq!(output.as_deref(), Some("f"));
+            assert_eq!(process.as_deref(), Some("x"));
+        }
+        let cli = merged(&["ostt", "-c", "--paste", "-o", "f", "process", "1", "x"]);
+        let Some(Commands::Process {
+            clipboard,
+            paste,
+            output,
+            ..
+        }) = cli.command
+        else {
+            panic!("expected process command");
+        };
+        assert!(clipboard && paste);
+        assert_eq!(output.as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn flags_after_the_subcommand_win_over_those_before_it() {
+        let cli = merged(&[
+            "ostt", "-o", "before", "-p", "one", "retry", "-o", "after", "-p", "two",
+        ]);
+        let Some(Commands::Retry {
+            output, process, ..
+        }) = cli.command
+        else {
+            panic!("expected retry command");
+        };
+        assert_eq!(output.as_deref(), Some("after"));
+        assert_eq!(process.as_deref(), Some("two"));
+    }
+
+    /// The action picker cannot run where its output or input is taken, also
+    /// when -p comes first, and `ostt process` takes its action by position.
+    #[test]
+    fn process_flag_before_the_subcommand_is_checked_like_one_after_it() {
+        for args in [
+            &["ostt", "-p=", "retry", "--format", "json"][..],
+            &["ostt", "-p=", "transcribe", "-"],
+            &["ostt", "-p=", "launch", "retry", "--format", "json"],
+            &["ostt", "-p", "x", "process", "1"],
+        ] {
+            assert!(validate_cli(&merged(args)).is_err(), "{args:?}");
+        }
+        for args in [
+            &["ostt", "-p", "x", "retry", "--format", "json"][..],
+            &["ostt", "-p", "x", "process", "list"],
+        ] {
+            assert!(validate_cli(&merged(args)).is_ok(), "{args:?}");
+        }
     }
 
     /// Before a subcommand, a top-level --attach would be silently ignored.

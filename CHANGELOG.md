@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt replace` keeps rules that were added to `ostt.toml` while it was open.
 - `ostt auth logout` keeps a model of another provider that was selected while it waited for confirmation.
 - `ostt auth` no longer hides an error, and reports success, because its message contains the word "cancelled".
+- `-c`, `--paste`, `-o` and `-p` also work before `ostt transcribe` and `ostt retry`, and the first three before `ostt process`. They were silently ignored there.
 
 ## 0.0.40 - 2026-12-08
 
