@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt history show 0`, `ostt history copy 0` and `ostt process 0` report that there is no such entry instead of using the latest one.
 - `ostt auth list` and `ostt auth status` print providers in alphabetical order instead of a random one.
 - `ostt auth login` and `ostt auth logout` fail with an error when there is no terminal to ask in, instead of doing nothing and reporting success.
+- `ostt replace` keeps rules that were added to `ostt.toml` while it was open.
 
 ## 0.0.40 - 2026-12-08
 
