@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ostt transcribe --save-recording` keeps a copy of the audio with OSTT's recordings, where `ostt retry` and `ostt replay` find it. It is for apps that record audio themselves, such as the dictation plugins: until now `ostt retry` picked an older recording than the one on top in `ostt history`. It works for files, stdin and `--stream`, and the audio is kept even if the model then fails to transcribe it.
+
+### Changed
+
+- `ostt retry` converts a recording that the local model cannot read, as `ostt transcribe` does. Retrying a recording made for a cloud model with a local model no longer fails.
+
 ### Fixed
 
+- `ostt transcribe - --stream` reads the audio while the model is still loading. Before, a microphone writing to it stalled once the pipe was full, after about two seconds, and the dictation plugin for Omarchy could lose the end of a dictation.
 - Saving a recording as Ogg Opus, the default for cloud models since 0.0.38, no longer crashes and loses the recording at some lengths.
 - `output_format = "flac"` saves recordings from microphones above 96 kHz, at 96 kHz, instead of failing.
 - Changes to keywords, the selected model and API keys made by several `ostt` processes at the same time are all kept.

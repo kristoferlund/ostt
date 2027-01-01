@@ -62,52 +62,38 @@ pub async fn handle_retry(
 
     // Transcribe
     tracing::debug!("Starting transcription for retry...");
-    let transcription_started = std::time::Instant::now();
-    match transcription::transcribe(&context.config, audio_path).await {
-        Ok(text) => {
-            let transcription_ms = output::elapsed_ms(transcription_started);
-            let raw_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
-            tracing::debug!("Retry transcription completed: {}", raw_text);
+    let (text, transcription_ms) =
+        super::transcribe::transcribe_file(&context.config, audio_path.clone()).await?;
+    let raw_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
+    tracing::debug!("Retry transcription completed: {}", raw_text);
 
-            let history_id = history::save_transcription(&raw_text)?;
-            let outcome = process::run_requested_action(
-                &config_data.process,
-                &raw_text,
-                &context.keywords,
-                process.as_deref(),
-                attachment,
-            )
-            .await;
-            let result = output::TranscriptionResult::new(
-                &context.selected_model,
-                raw_text,
-                history_id,
-                transcription_ms,
-                &outcome,
-            );
-            let has_explicit_target = output_file.is_some() || clipboard || paste;
-            output::deliver_transcription_result(
-                result,
-                outcome,
-                json,
-                has_explicit_target,
-                |text| {
-                    output::write_text(
-                        text,
-                        output_file,
-                        clipboard,
-                        paste,
-                        &config_data.output.paste,
-                        "Output text",
-                    )
-                },
-            )
-        }
-        Err(e) => {
-            tracing::error!("Retry transcription failed: {e}");
-            Err(crate::error::ProviderError(e).into())
-        }
-    }
+    let history_id = history::save_transcription(&raw_text)?;
+    let outcome = process::run_requested_action(
+        &config_data.process,
+        &raw_text,
+        &context.keywords,
+        process.as_deref(),
+        attachment,
+    )
+    .await;
+    let result = output::TranscriptionResult::new(
+        &context.selected_model,
+        raw_text,
+        history_id,
+        transcription_ms,
+        &outcome,
+    );
+    let has_explicit_target = output_file.is_some() || clipboard || paste;
+    output::deliver_transcription_result(result, outcome, json, has_explicit_target, |text| {
+        output::write_text(
+            text,
+            output_file,
+            clipboard,
+            paste,
+            &config_data.output.paste,
+            "Output text",
+        )
+    })
 }
 
 pub struct RetryOptions<'a> {

@@ -256,6 +256,11 @@ enum Commands {
         )]
         sample_rate: Option<u32>,
 
+        /// Keep a copy of the audio with OSTT's recordings, where `ostt retry` and
+        /// `ostt replay` find it. Only the newest recordings are kept.
+        #[arg(long)]
+        save_recording: bool,
+
         /// Transcribe 16 kHz mono s16le PCM from stdin as it arrives, printing
         /// partial and final results as JSON lines (requires `-` and `--format jsonl`)
         #[arg(long)]
@@ -1301,6 +1306,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             file,
             input_format,
             sample_rate,
+            save_recording,
             stream,
             clipboard,
             paste,
@@ -1322,6 +1328,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                     file,
                     input_format,
                     sample_rate,
+                    save_recording,
                     stream,
                     clipboard,
                     paste,

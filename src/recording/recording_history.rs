@@ -6,7 +6,12 @@
 use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+/// Files recordings are written to before they get their name. One this old is
+/// left over from an ostt that was ended meanwhile.
+const TEMP_PREFIX: &str = ".ostt-";
+const MAX_TEMP_AGE: Duration = Duration::from_secs(3600);
 
 /// Maximum number of saved recordings retained in the recordings directory.
 const MAX_RECORDINGS: usize = 10;
@@ -16,6 +21,7 @@ const MAX_RECORDINGS: usize = 10;
 /// If `keep` is provided, that path is never deleted even when filesystem
 /// timestamps tie (e.g. a recording just written before transcription starts).
 pub fn prune_old_recordings(keep: Option<&Path>) {
+    remove_leftovers();
     let recordings = match list_recording_files() {
         Ok(recordings) => recordings,
         Err(err) => {
@@ -25,6 +31,29 @@ pub fn prune_old_recordings(keep: Option<&Path>) {
     };
 
     prune_excess_files(&recordings, MAX_RECORDINGS, keep);
+}
+
+fn remove_leftovers() {
+    let Ok(entries) = crate::app_dirs::recordings_dir().and_then(|dir| Ok(fs::read_dir(dir)?))
+    else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_temp = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(TEMP_PREFIX));
+        let age = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        if is_temp && age.is_some_and(|age| age > MAX_TEMP_AGE) {
+            if let Err(err) = fs::remove_file(entry.path()) {
+                tracing::warn!("Failed to delete an unfinished recording: {err}");
+            }
+        }
+    }
 }
 
 fn prune_excess_files(sorted_oldest_first: &[PathBuf], max_keep: usize, keep: Option<&Path>) {
