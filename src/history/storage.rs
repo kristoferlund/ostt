@@ -167,9 +167,11 @@ impl HistoryManager {
         index: usize,
     ) -> Result<Option<TranscriptionEntry>> {
         let connection = self.get_connection()?;
+        let Some(offset) = index.checked_sub(1) else {
+            return Ok(None);
+        };
         // Counted the way `get_all_transcriptions` lists them, skipping rows
         // with a corrupt timestamp, so entry N here is entry N there.
-        let offset = index.saturating_sub(1);
         let mut statement = connection
             .prepare("SELECT id, text, created_at FROM transcriptions ORDER BY id DESC")?;
         let rows = statement.query_map([], |row| {
@@ -333,6 +335,8 @@ mod tests {
         let second = history.get_transcription_by_index(2).unwrap().unwrap();
         assert_eq!(second.text, "first before dst");
         assert!(history.get_transcription_by_index(3).unwrap().is_none());
+        // Entries count from 1; 0 is a mistake, not the latest entry.
+        assert!(history.get_transcription_by_index(0).unwrap().is_none());
     }
 
     #[test]

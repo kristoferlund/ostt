@@ -74,6 +74,24 @@ impl KeywordsManager {
             crate::config::edit::set_keywords(doc, keywords)
         })
     }
+
+    /// Applies `change` to the saved list, with no other ostt process changing
+    /// the config in between.
+    pub(crate) fn edit_keywords(
+        &self,
+        change: impl FnOnce(&mut Vec<String>) -> Result<()>,
+    ) -> Result<()> {
+        crate::config::edit::edit_config_file_at(&self.config_path, |doc| {
+            let saved = self.load_keywords()?;
+            let mut keywords = saved.clone();
+            change(&mut keywords)?;
+            if keywords != saved {
+                crate::config::edit::set_keywords(doc, &keywords)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Adds a new keyword to the list.
     ///
     /// # Arguments
@@ -82,28 +100,30 @@ impl KeywordsManager {
     /// # Errors
     /// - If loading or saving fails
     pub fn add_keyword(&mut self, keyword: String) -> Result<()> {
-        let mut keywords = self.load_keywords()?;
-        if !keywords.contains(&keyword) {
-            keywords.push(keyword);
-            self.save_keywords(&keywords)?;
-        }
-        Ok(())
+        let keyword = keyword.trim().to_string();
+        self.edit_keywords(|keywords| {
+            if !keyword.is_empty() && !keywords.contains(&keyword) {
+                keywords.push(keyword);
+            }
+            Ok(())
+        })
     }
 
-    /// Removes a keyword from the list.
+    /// Removes a keyword from the list, if it is still there.
     ///
     /// # Arguments
-    /// * `index` - Index of the keyword to remove
+    /// * `keyword` - The keyword to remove; by name, as its index can have
+    ///   changed since the caller read the list
     ///
     /// # Errors
     /// - If loading or saving fails
-    pub fn remove_keyword(&mut self, index: usize) -> Result<()> {
-        let mut keywords = self.load_keywords()?;
-        if index < keywords.len() {
-            keywords.remove(index);
-            self.save_keywords(&keywords)?;
-        }
-        Ok(())
+    pub fn remove_keyword(&mut self, keyword: &str) -> Result<()> {
+        self.edit_keywords(|keywords| {
+            if let Some(index) = keywords.iter().position(|saved| saved == keyword.trim()) {
+                keywords.remove(index);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -131,15 +151,19 @@ pub(crate) fn migrate_keywords_file(config_dir: &Path) -> Result<()> {
             .collect(),
     );
     let manager = KeywordsManager::new(config_dir)?;
-    if manager.load_keywords()?.is_empty() {
-        manager.save_keywords(&legacy)?;
-        tracing::info!(
-            "Moved {} keyword(s) from keywords.txt into [transcription].keywords in ostt.toml",
-            legacy.len()
-        );
-    } else if !legacy.is_empty() {
-        tracing::warn!("Ignoring keywords.txt: ostt.toml already has [transcription].keywords");
-    }
+    // In one step, so a keyword another ostt process adds meanwhile is kept.
+    manager.edit_keywords(|keywords| {
+        if keywords.is_empty() {
+            tracing::info!(
+                "Moving {} keyword(s) from keywords.txt into [transcription].keywords in ostt.toml",
+                legacy.len()
+            );
+            *keywords = legacy;
+        } else if !legacy.is_empty() {
+            tracing::warn!("Ignoring keywords.txt: ostt.toml already has [transcription].keywords");
+        }
+        Ok(())
+    })?;
     fs::rename(&legacy_path, config_dir.join("keywords.txt.migrated"))?;
     Ok(())
 }
@@ -172,6 +196,50 @@ mod tests {
             // The full config loader sees the same keywords.
             let config: crate::config::OsttConfig = toml::from_str(&content).unwrap();
             assert_eq!(config.transcription.keywords, ["OSTT", "Rödeby"]);
+        });
+    }
+
+    /// Scripts and the keywords screen can change the list at the same time.
+    /// Each change used to start from the list it had read earlier, so the
+    /// last one to save dropped the others' words.
+    #[test]
+    fn keywords_added_at_the_same_time_are_all_kept() {
+        with_config_dir(|dir| {
+            fs::write(dir.join("ostt.toml"), CONFIG).unwrap();
+            std::thread::scope(|scope| {
+                for thread in 0..4 {
+                    scope.spawn(move || {
+                        let mut manager = KeywordsManager::new(dir).unwrap();
+                        for word in 0..10 {
+                            manager.add_keyword(format!("{thread}-{word}")).unwrap();
+                        }
+                    });
+                }
+            });
+            let keywords = KeywordsManager::new(dir).unwrap().load_keywords().unwrap();
+            assert_eq!(keywords.len(), 40, "{keywords:?}");
+        });
+    }
+
+    /// The saved list is trimmed when it is read, so a word with spaces
+    /// around it is the same word.
+    #[test]
+    fn keywords_are_trimmed_before_they_are_compared() {
+        with_config_dir(|dir| {
+            fs::write(dir.join("ostt.toml"), CONFIG).unwrap();
+            let mut manager = KeywordsManager::new(dir).unwrap();
+            manager.add_keyword("api".to_string()).unwrap();
+            manager.add_keyword("  api ".to_string()).unwrap();
+            manager.add_keyword("  ".to_string()).unwrap();
+            assert_eq!(manager.load_keywords().unwrap(), ["api"]);
+            let content = fs::read_to_string(dir.join("ostt.toml")).unwrap();
+            assert!(
+                content.contains("keywords = [\n    \"api\",\n]"),
+                "{content}"
+            );
+
+            manager.remove_keyword(" api ").unwrap();
+            assert!(manager.load_keywords().unwrap().is_empty());
         });
     }
 

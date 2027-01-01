@@ -131,8 +131,10 @@ fn encode_ogg_opus<W: Write>(
     let mut frame = vec![0i16; frame_len];
     let mut packet = vec![0u8; OPUS_MAX_PACKET];
     for index in 0..packets {
-        let start = index * frame_len;
-        let available = samples.len().saturating_sub(start).min(frame_len);
+        // The last frame can hold only the delay's silence and start past the
+        // end of the audio.
+        let start = (index * frame_len).min(samples.len());
+        let available = (samples.len() - start).min(frame_len);
         frame[..available].copy_from_slice(&samples[start..start + available]);
         frame[available..].fill(0);
         let len = encoder
@@ -254,6 +256,22 @@ mod tests {
                     assert!(score > 0.8, "{rate} Hz, {seconds} s: correlation {score}");
                 }
             }
+        }
+    }
+
+    /// A recording that fails to encode is lost. The encoder's delay can need
+    /// a last frame with no recorded audio in it, so every length within a
+    /// frame must encode, whatever the microphone's buffers add up to.
+    #[test]
+    fn ogg_opus_encodes_every_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ogg");
+        let frame = 16_000 * OPUS_FRAME_MS as usize / 1_000;
+        let audio = speechlike(16_000, 0.1);
+        for len in frame..=2 * frame {
+            write_ogg_opus(&path, &audio[..len], 16_000, 24_000).unwrap();
+            let decoded = decode_file_to_mono(&path, 16_000).unwrap();
+            assert_eq!(decoded.len(), len);
         }
     }
 

@@ -10,7 +10,9 @@ use anyhow::Context;
 use indexmap::IndexMap;
 use toml_edit::{value, Array, DocumentMut, Item, Table, Value};
 
-/// Applies `edit` to the config file and writes the result back.
+/// Applies `edit` to the config file and writes the result back. Other ostt
+/// processes wait their turn, so `edit` must take what it changes from the
+/// document, or read it itself, not from an earlier load.
 pub(crate) fn edit_config_file(
     edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -22,6 +24,7 @@ pub(crate) fn edit_config_file_at(
     path: &Path,
     edit: impl FnOnce(&mut DocumentMut) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let _lock = crate::app_dirs::lock_for_edit(path);
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -31,7 +34,10 @@ pub(crate) fn edit_config_file_at(
         .parse()
         .with_context(|| format!("{} is not valid TOML", path.display()))?;
     edit(&mut doc)?;
-    crate::app_dirs::write_private_preserving_symlink(path, doc.to_string().as_bytes())?;
+    let edited = doc.to_string();
+    if edited != content {
+        crate::app_dirs::write_private_preserving_symlink(path, edited.as_bytes())?;
+    }
     Ok(())
 }
 
@@ -58,8 +64,10 @@ pub(crate) fn set_selected_model(
     Ok(())
 }
 
-/// Sets `[transcription].keywords`, one keyword per line so the list is easy to
-/// edit by hand. An empty list removes the key.
+/// Makes `[transcription].keywords` hold exactly `keywords`, in a new list one
+/// per line so it is easy to edit by hand. Words already in the file keep their
+/// place, layout and comments; new words are appended in order. An empty list
+/// removes the key.
 pub(crate) fn set_keywords(doc: &mut DocumentMut, keywords: &[String]) -> anyhow::Result<()> {
     if keywords.is_empty() {
         if let Some(transcription) = existing_table_mut(doc, "transcription")? {
@@ -68,18 +76,93 @@ pub(crate) fn set_keywords(doc: &mut DocumentMut, keywords: &[String]) -> anyhow
         remove_if_empty(doc, "transcription");
         return Ok(());
     }
-    let mut array: Array = keywords.iter().map(String::as_str).collect();
-    for keyword in array.iter_mut() {
-        keyword.decor_mut().set_prefix("\n    ");
-    }
-    array.set_trailing_comma(true);
-    array.set_trailing("\n");
-    set_value(
-        table_mut(doc, "transcription", false)?,
-        "keywords",
-        array.into(),
-    );
+    let transcription = table_mut(doc, "transcription", false)?;
+    let mut array = transcription
+        .get("keywords")
+        .and_then(Item::as_array)
+        .cloned()
+        .unwrap_or_default();
+    update_keyword_array(&mut array, keywords);
+    set_value(transcription, "keywords", array.into());
     Ok(())
+}
+
+fn update_keyword_array(array: &mut Array, keywords: &[String]) {
+    // The list as its words and the text before each: line breaks,
+    // indentation, and comments, where one behind a word belongs to the text
+    // before the next. `tail` is the text after the last word.
+    let mut words: Vec<(String, Value)> = Vec::new();
+    let mut tail = String::new();
+    for value in array.iter() {
+        let text = |raw: Option<&toml_edit::RawString>| {
+            raw.and_then(|raw| raw.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let before = tail + &text(value.decor().prefix());
+        tail = text(value.decor().suffix());
+        words.push((before, value.clone()));
+    }
+    tail += array.trailing().as_str().unwrap_or_default();
+
+    let mut new: Vec<&str> = keywords.iter().map(String::as_str).collect();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index].1.as_str().map(str::trim);
+        if let Some(found) = new.iter().position(|keyword| Some(*keyword) == word) {
+            new.remove(found);
+            index += 1;
+            continue;
+        }
+        let (before, _) = words.remove(index);
+        match words.get_mut(index) {
+            Some((after, _)) => *after = text_without_word(&before, after, false),
+            None => tail = text_without_word(&before, &tail, true),
+        }
+    }
+
+    if words.is_empty() && !tail.contains('\n') {
+        tail = "\n".to_string();
+    }
+    for keyword in new {
+        let indent = words
+            .last()
+            .and_then(|(before, _)| before.rsplit_once('\n'))
+            .map(|(_, indent)| indent.to_string());
+        let before = match (tail.rsplit_once('\n'), indent) {
+            (Some((comments, closing)), indent) => {
+                let indent = indent.unwrap_or_else(|| "    ".to_string());
+                let before = format!("{comments}\n{indent}");
+                tail = format!("\n{closing}");
+                before
+            }
+            (None, Some(indent)) => format!("\n{indent}"),
+            (None, None) => " ".to_string(),
+        };
+        words.push((before, keyword.into()));
+    }
+
+    array.clear();
+    for (before, mut value) in words {
+        *value.decor_mut() = toml_edit::Decor::new(before, "");
+        array.push_formatted(value);
+    }
+    if tail.contains('\n') {
+        array.set_trailing_comma(true);
+    }
+    array.set_trailing(tail);
+}
+
+/// The text left between two words, or after the last, when the word between
+/// `before` and `after` is removed. A word that starts its line takes the rest
+/// of the line along, with the comment on it; other comments stay.
+fn text_without_word(before: &str, after: &str, last: bool) -> String {
+    match (before.rsplit_once('\n'), after.find('\n')) {
+        (Some((above, _)), Some(line_end)) => format!("{above}{}", &after[line_end..]),
+        (Some((above, _)), None) if last && above.contains('#') => format!("{above}\n"),
+        (_, None) if !last => before.to_string(),
+        _ => after.to_string(),
+    }
 }
 
 /// Makes `[text.replace]` hold exactly `rules`. Rules already in the file keep
@@ -276,6 +359,68 @@ width = 90 # wide enough for the waveform
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    /// Users group and annotate their keywords; the list used to be rebuilt
+    /// on every change, without the comments in it.
+    #[test]
+    fn changing_keywords_keeps_the_comments_in_the_list() {
+        let commented = "[transcription]\nkeywords = [\n  # people\n  \"Anna\", # boss\n  \"Bo\",\n  # tools\n  \"ostt\", # this\n]\n";
+        let change = |content: &str, keywords: &[&str]| {
+            let keywords: Vec<String> = keywords.iter().map(ToString::to_string).collect();
+            let updated = edited(content, |doc| set_keywords(doc, &keywords).unwrap());
+            let config: toml::Table = updated.parse().unwrap();
+            let saved: Vec<&str> = config["transcription"]["keywords"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|keyword| keyword.as_str().unwrap())
+                .collect();
+            assert_eq!(saved, keywords, "{updated}");
+            updated
+        };
+
+        // A new word goes last, after the comment on the line before it.
+        assert_eq!(
+            change(commented, &["Anna", "Bo", "ostt", "api"]),
+            commented.replace("# this\n", "# this\n  \"api\",\n")
+        );
+        // A removed word takes the comment behind it along, and no other.
+        assert_eq!(
+            change(commented, &["Bo", "ostt"]),
+            commented.replace("  \"Anna\", # boss\n", "")
+        );
+        assert_eq!(
+            change(commented, &["Anna", "ostt"]),
+            commented.replace("  \"Bo\",\n", "")
+        );
+        assert_eq!(
+            change(commented, &["Anna", "Bo"]),
+            commented.replace("  \"ostt\", # this\n", "")
+        );
+
+        // Lists on one line, without a last comma, or with a comma-less comment.
+        let inline = "[transcription]\nkeywords = [\"a\", \"b\"]\n";
+        assert_eq!(
+            change(inline, &["a", "b", "c"]),
+            inline.replace("\"b\"", "\"b\", \"c\"")
+        );
+        assert_eq!(change(inline, &["b"]), inline.replace("\"a\", ", ""));
+        assert_eq!(change(inline, &["a"]), inline.replace(", \"b\"", ""));
+        let no_comma = "[transcription]\nkeywords = [\n  \"a\",\n  \"b\" # last\n]\n";
+        assert_eq!(
+            change(no_comma, &["a", "b", "c", "d"]),
+            no_comma.replace("\"b\" # last\n", "\"b\", # last\n  \"c\",\n  \"d\",\n")
+        );
+        change(no_comma, &["a"]);
+        change(
+            "[transcription]\nkeywords = [\"a\", # x\n \"b\", \"c\" # y\n , \"d\"]\n",
+            &["a", "d", "e"],
+        );
+        change(
+            "[transcription]\nkeywords = [\n # none yet\n]\n",
+            &["a", "b"],
         );
     }
 

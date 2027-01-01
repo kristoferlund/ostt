@@ -16,6 +16,24 @@ fn ignore_ctrl_c() -> std::io::Result<()> {
     .map(drop)
 }
 
+/// The error for a prompt that got no answer. Only the user cancelling it is a
+/// cancellation, which ends quietly; without a terminal to ask in nothing was
+/// done, and a script must be told so.
+fn prompt_error(what: &str, error: std::io::Error) -> anyhow::Error {
+    let problem = match error.kind() {
+        std::io::ErrorKind::Interrupted => "was cancelled",
+        _ => "needs a terminal",
+    };
+    anyhow::Error::new(error).context(format!("{what} {problem}"))
+}
+
+/// Whether `error` is the user cancelling a prompt, from [`prompt_error`].
+pub(crate) fn is_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+}
+
 /// Handles cloud provider API key management.
 pub async fn handle_auth() -> Result<(), anyhow::Error> {
     handle_auth_login(None).await
@@ -47,12 +65,12 @@ pub async fn handle_auth_login(provider_id: Option<String>) -> Result<(), anyhow
         password(&api_key_prompt)
             .allow_empty()
             .interact()
-            .map_err(|e| anyhow::anyhow!("API key input cancelled: {e}"))?
+            .map_err(|e| prompt_error("API key input", e))?
     } else {
         let api_key_prompt = format!("Enter API key for {}:", selected_provider.name());
         password(&api_key_prompt)
             .interact()
-            .map_err(|e| anyhow::anyhow!("API key input cancelled: {e}"))?
+            .map_err(|e| prompt_error("API key input", e))?
     };
 
     let api_key_to_save = if api_key.is_empty() {
@@ -77,10 +95,7 @@ pub async fn handle_auth_login(provider_id: Option<String>) -> Result<(), anyhow
     Ok(())
 }
 
-pub async fn handle_logout(
-    config_data: &config::OsttConfig,
-    provider_id: Option<String>,
-) -> Result<(), anyhow::Error> {
+pub async fn handle_logout(provider_id: Option<String>) -> Result<(), anyhow::Error> {
     tracing::info!("=== ostt Logout ===");
 
     ignore_ctrl_c()?;
@@ -106,7 +121,7 @@ pub async fn handle_logout(
         selected_provider.name()
     ))
     .interact()
-    .map_err(|e| anyhow::anyhow!("Confirmation cancelled: {e}"))?;
+    .map_err(|e| prompt_error("Confirmation", e))?;
 
     if !confirmed {
         outro("Logout cancelled.")?;
@@ -115,7 +130,7 @@ pub async fn handle_logout(
 
     config::clear_api_key(selected_provider.id())?;
     let cleared_selection =
-        clear_selected_model_if_provider_matches(config_data, selected_provider.id())?;
+        config::clear_selected_model_if(|selected| selected.provider_id == selected_provider.id())?;
 
     if cleared_selection {
         outro("Credential removed. Active model cleared; run `ostt model` to choose a model.")?;
@@ -168,7 +183,7 @@ fn select_provider(
     }
     let selected_idx: usize = select_prompt
         .interact()
-        .map_err(|e| anyhow::anyhow!("Selection cancelled: {e}"))?;
+        .map_err(|e| prompt_error("Selection", e))?;
 
     Ok(providers[selected_idx].clone())
 }
@@ -200,20 +215,6 @@ fn authorized_cloud_providers(
         .into_iter()
         .filter(|provider| authorized.contains(provider.id()))
         .collect()
-}
-
-fn clear_selected_model_if_provider_matches(
-    config_data: &config::OsttConfig,
-    provider_id: &str,
-) -> anyhow::Result<bool> {
-    if config_data.transcription.provider.as_deref() == Some(provider_id)
-        && config_data.transcription.model.is_some()
-    {
-        config::clear_selected_model()?;
-        return Ok(true);
-    }
-
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -280,6 +281,22 @@ mod tests {
         }
     }
 
+    /// A cancelled prompt ends quietly with exit 0, so nothing else may count
+    /// as one, whatever its message says.
+    #[test]
+    fn only_a_prompt_the_user_cancelled_counts_as_cancelled() {
+        use std::io::ErrorKind;
+        let error = |kind: ErrorKind| prompt_error("Confirmation", kind.into());
+        assert!(is_cancelled(&error(ErrorKind::Interrupted)));
+        assert!(!is_cancelled(&error(ErrorKind::NotConnected)));
+        let unknown = provider_by_id("cancelled", &[]).unwrap_err();
+        assert!(!is_cancelled(&unknown), "{unknown}");
+        assert_eq!(
+            error(ErrorKind::NotConnected).to_string(),
+            "Confirmation needs a terminal"
+        );
+    }
+
     #[test]
     fn login_provider_options_exclude_local() {
         let providers = cloud_providers();
@@ -324,23 +341,42 @@ mod tests {
     }
 
     #[test]
+    fn api_keys_saved_at_the_same_time_are_all_kept() {
+        let _guard = test_env_lock();
+        let _home = TestHome::new();
+
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    for key in 0..10 {
+                        config::save_api_key(&format!("p{thread}-{key}"), "sk").expect("save");
+                    }
+                });
+            }
+        });
+        let saved = config::get_authorized_providers().expect("list providers");
+        assert_eq!(saved.len(), 40, "{saved:?}");
+        // `auth list` prints them in this order, the same on every run.
+        assert!(saved.is_sorted(), "{saved:?}");
+    }
+
+    #[test]
     fn logout_clears_selected_model_only_for_matching_provider() {
         let _guard = test_env_lock();
         let _home = TestHome::new();
 
         config::save_selected_model("openai", "whisper-1").expect("save selected model");
 
-        let config_data = config::OsttConfig::load().expect("load config");
-        assert!(
-            !clear_selected_model_if_provider_matches(&config_data, "groq").expect("clear groq")
-        );
+        let log_out = |provider: &str| {
+            config::clear_selected_model_if(|selected| selected.provider_id == provider)
+                .expect("clear selection")
+        };
+        assert!(!log_out("groq"));
         assert!(config::get_selected_model_entry()
             .expect("load selected model")
             .is_some());
 
-        assert!(
-            clear_selected_model_if_provider_matches(&config_data, "openai").expect("clear openai")
-        );
+        assert!(log_out("openai"));
         assert!(config::get_selected_model_entry()
             .expect("load selected model")
             .is_none());

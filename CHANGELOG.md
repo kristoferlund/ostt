@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving a recording as Ogg Opus, the default for cloud models since 0.0.38, no longer crashes and loses the recording at some lengths.
+- `output_format = "flac"` saves recordings from microphones above 96 kHz, at 96 kHz, instead of failing.
+- Changes to keywords, the selected model and API keys made by several `ostt` processes at the same time are all kept.
+- `ostt keyword add` and `remove` ignore spaces around a word, as the saved list does, so they no longer add a duplicate or fail to find it.
+- Adding or removing a keyword keeps the comments and layout of the `keywords` list in `ostt.toml`.
+- Empty or relative `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` are ignored, as the XDG specification says, instead of putting OSTT's files in the current folder.
+- `ostt history show 0`, `ostt history copy 0` and `ostt process 0` report that there is no such entry instead of using the latest one.
+- `ostt auth list` and `ostt auth status` print providers in alphabetical order instead of a random one.
+- `ostt auth login` and `ostt auth logout` fail with an error when there is no terminal to ask in, instead of doing nothing and reporting success.
+- `ostt replace` keeps rules that were added to `ostt.toml` while it was open.
+- `ostt auth logout` keeps a model of another provider that was selected while it waited for confirmation.
+- `ostt auth` no longer hides an error, and reports success, because its message contains the word "cancelled".
+- `-c`, `--paste`, `-o` and `-p` also work before `ostt transcribe` and `ostt retry`, and the first three before `ostt process`. They were silently ignored there.
+- Replace rules that start or end with a sign or space also match directly next to a word, such as `.net` in `asp.net` or `" comma"` in `hello comma`. A rule for a lone sign, such as `"-"`, now also matches inside `well-known`.
+- A recording that cannot be saved in the configured `output_format`, for example because ffmpeg rejects its options, is kept and transcribed as 16 kHz WAV instead of being lost. The log says why.
+
 ## 0.0.40 - 2026-12-08
 
 ### Added

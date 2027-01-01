@@ -5,7 +5,7 @@
 //! device, converted to mono, and saved in the requested format: by OSTT's own
 //! encoders, or by ffmpeg for formats only ffmpeg makes.
 
-use crate::audio::output_format::EncodePlan;
+use crate::audio::output_format::{EncodePlan, NativeCodec, NativeFormat};
 use crate::config::OsttConfig;
 
 use super::ffmpeg::find_ffmpeg;
@@ -207,7 +207,10 @@ impl AudioRecorder {
     ///
     /// A native format is encoded directly. For an ffmpeg format the audio is
     /// first saved as a temporary WAV file, then converted with ffmpeg. Either
-    /// way the recording appears only once encoding succeeds.
+    /// way the recording appears only once encoding succeeds. If it fails, the
+    /// recording is kept as a WAV file instead.
+    ///
+    /// Returns the path of the saved file, or `None` if nothing was recorded.
     ///
     /// # Arguments
     /// * `output_path` - Path where the final encoded audio will be saved
@@ -220,7 +223,7 @@ impl AudioRecorder {
         &mut self,
         output_path: Option<PathBuf>,
         plan: &EncodePlan,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         // Stop the audio stream
         self.stream = None;
 
@@ -234,7 +237,7 @@ impl AudioRecorder {
 
         if sample_count == 0 {
             tracing::warn!("Recording stopped with no samples captured");
-            return Ok(());
+            return Ok(None);
         }
 
         // Calculate and log recording duration
@@ -247,42 +250,69 @@ impl AudioRecorder {
         );
 
         // Save in the requested format
-        if let Some(output_file) = output_path {
-            match plan {
-                EncodePlan::Native(format) => {
-                    let temp_output = encoding_temp_file(&output_file)?;
-                    crate::audio::encode_native(&temp_output, &samples, self.sample_rate, format)
-                        .context("audio encoding failed")?;
-                    temp_output
-                        .persist(&output_file)
-                        .map_err(|err| anyhow!("Failed to persist encoded audio: {}", err.error))?;
-                }
-                EncodePlan::Ffmpeg(format) => {
-                    // Next to the recording, in the private recordings directory, as
-                    // a new file only this user can read; removed when dropped.
-                    let temp_wav = tempfile::Builder::new()
-                        .prefix(".ostt-")
-                        .suffix(".wav")
-                        .tempfile_in(output_file.parent().unwrap_or(Path::new(".")))
-                        .context("failed to create the temporary recording")?
-                        .into_temp_path();
-
-                    self.save_wav(&samples, &temp_wav)?;
-                    self.convert_with_ffmpeg(&temp_wav, &output_file, format)?;
-                }
-            }
-
-            // Log final file info
-            let file_size = std::fs::metadata(&output_file)?.len();
-            tracing::debug!(
-                "Audio saved: {} ({} bytes, format: {:?})",
-                output_file.display(),
-                file_size,
-                plan
-            );
+        let Some(mut output_file) = output_path else {
+            return Ok(None);
+        };
+        if let Err(err) = self.encode(&samples, &output_file, plan) {
+            tracing::warn!("{err:#}. Keeping the recording as WAV instead.");
+            output_file.set_extension("wav");
+            let wav = |sample_rate| {
+                EncodePlan::Native(NativeFormat {
+                    codec: NativeCodec::Wav,
+                    sample_rate,
+                    bitrate: 0,
+                })
+            };
+            // At the rate local models need, which also keeps uploads small;
+            // as recorded if that fails too.
+            self.encode(&samples, &output_file, &wav(Some(16_000)))
+                .or_else(|_| self.encode(&samples, &output_file, &wav(None)))
+                .map_err(|wav_err| {
+                    err.context(format!("could not keep a WAV file either: {wav_err:#}"))
+                })?;
         }
 
-        Ok(())
+        // Log final file info
+        let file_size = std::fs::metadata(&output_file)?.len();
+        tracing::debug!(
+            "Audio saved: {} ({} bytes, format: {:?})",
+            output_file.display(),
+            file_size,
+            plan
+        );
+        Ok(Some(output_file))
+    }
+
+    /// Encodes `samples` to `output_file`, which appears only on success.
+    fn encode(&self, samples: &[i16], output_file: &Path, plan: &EncodePlan) -> Result<()> {
+        match plan {
+            EncodePlan::Native(format) => {
+                let temp_output = encoding_temp_file(output_file)?;
+                let rate = self.sample_rate;
+                // A bug in an encoder must not cost the recording either.
+                std::panic::catch_unwind(|| {
+                    crate::audio::encode_native(&temp_output, samples, rate, format)
+                })
+                .unwrap_or_else(|_| Err(anyhow!("the encoder crashed")))
+                .context("audio encoding failed")?;
+                temp_output
+                    .persist(output_file)
+                    .map_err(|err| anyhow!("Failed to persist encoded audio: {}", err.error))
+            }
+            EncodePlan::Ffmpeg(format) => {
+                // Next to the recording, in the private recordings directory, as
+                // a new file only this user can read; removed when dropped.
+                let temp_wav = tempfile::Builder::new()
+                    .prefix(".ostt-")
+                    .suffix(".wav")
+                    .tempfile_in(output_file.parent().unwrap_or(Path::new(".")))
+                    .context("failed to create the temporary recording")?
+                    .into_temp_path();
+
+                self.save_wav(samples, &temp_wav)?;
+                self.convert_with_ffmpeg(&temp_wav, output_file, format)
+            }
+        }
     }
 
     /// Handles incoming audio data from the audio callback.
@@ -692,6 +722,42 @@ mod tests {
         }
         assert_eq!(recorder.recent_samples(4), vec![9996, 9997, 9998, 9999]);
         assert_eq!(recorder.recent_samples(20_000).len(), 10_000);
+    }
+
+    /// The audio exists only in memory until it is saved, so a format that
+    /// cannot be encoded must not cost the user the recording.
+    #[test]
+    fn a_recording_that_cannot_be_encoded_is_kept_as_wav() {
+        let impossible = NativeFormat {
+            codec: NativeCodec::OggOpus,
+            sample_rate: None,
+            // Below what libopus accepts.
+            bitrate: 0,
+        };
+        for plan in [
+            EncodePlan::Ffmpeg("no_such_codec -ar 48000".to_string()),
+            EncodePlan::resolve("audio/mp3 -ab 16k", || true),
+            EncodePlan::Native(impossible),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut recorder = AudioRecorder::new(&OsttConfig::default());
+            recorder.sample_rate = 48_000;
+            *recorder.samples.lock().unwrap() = vec![1_000; 4_800];
+
+            let path = dir.path().join(format!("a.{}", plan.extension()));
+            let saved = recorder.stop_recording(Some(path), &plan).unwrap();
+            assert_eq!(saved, Some(dir.path().join("a.wav")));
+
+            let files: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(files, ["a.wav"], "{plan:?}");
+            let mut wav = hound::WavReader::open(dir.path().join("a.wav")).unwrap();
+            // What local models need, and small enough to upload.
+            assert_eq!(wav.spec().sample_rate, 16_000);
+            assert_eq!(wav.samples::<i16>().count(), 1_600);
+        }
     }
 
     #[test]

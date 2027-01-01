@@ -20,6 +20,7 @@ pub use file::{
     ReferenceLevel, TextConfig, TranscriptionSelectionConfig, VisualizationType,
 };
 pub use secrets::{clear_api_key, get_api_key, get_authorized_providers, save_api_key};
+pub(crate) use selection::clear_selected_model_if;
 pub use selection::{
     clear_selected_model, get_selected_model, get_selected_model_entry, parse_provider_model,
     save_selected_model, SelectedModel,

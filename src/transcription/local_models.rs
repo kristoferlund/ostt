@@ -1119,13 +1119,11 @@ pub fn delete_model_for_provider(
         save_state(&state)?;
     }
 
-    if config::get_selected_model_entry()?.is_some_and(|selected| {
+    config::clear_selected_model_if(|selected| {
         provider_id.as_deref().is_some_and(|provider_id| {
             selected.provider_id == provider_id && selected.model_id == model_id
         })
-    }) {
-        config::clear_selected_model()?;
-    }
+    })?;
 
     Ok(())
 }

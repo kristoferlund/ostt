@@ -107,16 +107,20 @@ fn run(config: OsttConfig) -> Result<()> {
             Routed::Ignored(_) | Routed::Redraw => continue,
             Routed::Quit => break,
         };
-        if update(&mut state, msg)? {
-            save_replace_rules(&state.config.text.replace)?;
+        if let Some((source, target)) = update(&mut state, msg)? {
+            state.config.text.replace = save_replace_rule(source, target)?;
+            state.refresh_rules();
         }
     }
     Ok(())
 }
 
-/// Returns whether the rules changed and need saving. Unlike keywords, which
-/// take their manager, saving here writes the real config path, so `run` does it.
-fn update(state: &mut State, msg: Msg) -> Result<bool> {
+/// A rule to save, by its Find text: the new replacement, or `None` to delete it.
+type RuleChange = (String, Option<String>);
+
+/// Returns the change that needs saving, if any. Unlike keywords, which take
+/// their manager, saving here writes the real config path, so `run` does it.
+fn update(state: &mut State, msg: Msg) -> Result<Option<RuleChange>> {
     match msg {
         Msg::Focus(focus) => state.focus = focus,
         Msg::Select(index) => state.selected = Some(index),
@@ -129,26 +133,28 @@ fn update(state: &mut State, msg: Msg) -> Result<bool> {
         }
         Msg::Next => state.focus = FocusState::intent([FORM, "input-1"]),
         Msg::Add => {
-            let source = state.source_input.value().trim();
+            let source = state.source_input.value().trim().to_string();
             if source.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             let target = state.target_input.value().trim().to_string();
-            state.config.text.replace.insert(source.to_string(), target);
+            let rules = &mut state.config.text.replace;
+            rules.insert(source.clone(), target.clone());
             state.refresh_rules();
             state.close_form();
-            return Ok(true);
+            return Ok(Some((source, Some(target))));
         }
         Msg::Delete => {
-            if let Some(index) = state.selected {
-                state.config.text.replace.shift_remove_index(index);
+            let rules = &mut state.config.text.replace;
+            let removed = state.selected.and_then(|i| rules.shift_remove_index(i));
+            if let Some((source, _)) = removed {
                 state.refresh_rules();
-                return Ok(true);
+                return Ok(Some((source, None)));
             }
         }
         Msg::Dismiss => state.close_form(),
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn chrome(state: &State) -> Chrome<'static> {
@@ -200,10 +206,23 @@ fn declare(ctx: &mut DeclareCtx<'_, State, Msg>, body: Rect, state: &State) {
     }
 }
 
-fn save_replace_rules(replace_rules: &indexmap::IndexMap<String, String>) -> Result<()> {
+/// Saves one change to the rules as they are in the file now, and returns them:
+/// the file can have been edited since this screen read it.
+fn save_replace_rule(
+    source: String,
+    target: Option<String>,
+) -> Result<indexmap::IndexMap<String, String>> {
+    let mut rules = indexmap::IndexMap::new();
     crate::config::edit::edit_config_file(|doc| {
-        crate::config::edit::set_replace_rules(doc, replace_rules)
-    })
+        let config = OsttConfig::load().map_err(|err| anyhow::anyhow!(err.to_string()))?;
+        rules = config.text.replace;
+        match target {
+            Some(target) => rules.insert(source, target),
+            None => rules.shift_remove(&source),
+        };
+        crate::config::edit::set_replace_rules(doc, &rules)
+    })?;
+    Ok(rules)
 }
 
 #[cfg(test)]
@@ -247,7 +266,7 @@ mod tests {
             ratcn.handle_event(KeyCode::Enter, &state),
             EventResult::Emit(Msg::Next)
         ));
-        assert!(!update(&mut state, Msg::Next).unwrap());
+        assert!(update(&mut state, Msg::Next).unwrap().is_none());
         paint(&state, &mut ratcn);
         assert!(matches!(
             ratcn.handle_event(KeyCode::Enter, &state),
@@ -263,7 +282,10 @@ mod tests {
         update(&mut state, Msg::Source(InputState::new("api"))).unwrap();
         update(&mut state, Msg::Target(InputState::new("API"))).unwrap();
 
-        assert!(update(&mut state, Msg::Add).unwrap());
+        assert_eq!(
+            update(&mut state, Msg::Add).unwrap(),
+            Some(("api".to_string(), Some("API".to_string())))
+        );
         assert_eq!(state.config.text.replace, replace_rules(&[("api", "API")]));
         assert_eq!(state.rules, ["api → API"]);
         assert!(!state.modals.is_open(FORM));
@@ -278,10 +300,41 @@ mod tests {
         let mut state = State::new(config);
         state.selected = Some(1);
 
-        assert!(update(&mut state, Msg::Delete).unwrap());
+        assert_eq!(
+            update(&mut state, Msg::Delete).unwrap(),
+            Some(("ostt".to_string(), None))
+        );
         assert_eq!(state.config.text.replace, replace_rules(&[("api", "API")]));
         assert_eq!(state.rules, ["api → API"]);
         assert_eq!(state.selected, Some(0));
+    }
+
+    /// The screen can stay open while the config is edited elsewhere. Saving
+    /// used to write back every rule as it was when the screen opened.
+    #[test]
+    fn saving_a_rule_keeps_rules_changed_since_the_screen_opened() {
+        let _guard = crate::transcription::local_models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        let path = crate::app_dirs::config_path().unwrap();
+        let config = "[audio]\n[text.replace]\none = \"1\"\nelsewhere = \"2\"\n";
+        std::fs::write(path, config).unwrap();
+
+        let deleted = save_replace_rule("one".to_string(), None);
+        let added = save_replace_rule("three".to_string(), Some("3".to_string()));
+        let saved = OsttConfig::load().map(|config| config.text.replace);
+        match previous {
+            Some(previous) => std::env::set_var("XDG_CONFIG_HOME", previous),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+
+        assert_eq!(deleted.unwrap(), replace_rules(&[("elsewhere", "2")]));
+        let rules = replace_rules(&[("elsewhere", "2"), ("three", "3")]);
+        assert_eq!(added.unwrap(), rules);
+        assert_eq!(saved.unwrap(), rules);
     }
 
     /// Cancelling the form closes it and forgets what was typed.
@@ -292,7 +345,7 @@ mod tests {
         update(&mut state, Msg::Source(InputState::new("api"))).unwrap();
         update(&mut state, Msg::Target(InputState::new("API"))).unwrap();
 
-        assert!(!update(&mut state, Msg::Dismiss).unwrap());
+        assert!(update(&mut state, Msg::Dismiss).unwrap().is_none());
         assert!(!state.modals.is_open(FORM));
         assert_eq!(state.source_input.value(), "");
         assert_eq!(state.target_input.value(), "");
@@ -306,7 +359,7 @@ mod tests {
         update(&mut state, Msg::Open).unwrap();
         update(&mut state, Msg::Target(InputState::new("API"))).unwrap();
 
-        assert!(!update(&mut state, Msg::Add).unwrap());
+        assert!(update(&mut state, Msg::Add).unwrap().is_none());
         assert!(state.config.text.replace.is_empty());
         assert!(state.modals.is_open(FORM));
         assert_eq!(state.target_input.value(), "API");

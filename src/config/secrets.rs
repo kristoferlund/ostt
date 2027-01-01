@@ -36,6 +36,7 @@ fn get_secrets_dir() -> anyhow::Result<PathBuf> {
 pub fn save_api_key(provider_id: &str, api_key: &str) -> anyhow::Result<()> {
     let secrets_dir = get_secrets_dir()?;
     let credentials_file = secrets_dir.join("credentials");
+    let _lock = crate::app_dirs::lock_for_edit(&credentials_file);
 
     let mut credentials: HashMap<String, String> = if credentials_file.exists() {
         load_credentials(&credentials_file)?
@@ -71,7 +72,7 @@ pub fn get_api_key(provider_id: &str) -> anyhow::Result<Option<String>> {
     Ok(credentials.get(provider_id).cloned())
 }
 
-/// Returns all available provider IDs that have API keys saved.
+/// Returns all available provider IDs that have API keys saved, sorted.
 ///
 /// # Errors
 /// - If the secrets directory cannot be determined
@@ -87,7 +88,9 @@ pub fn get_authorized_providers() -> anyhow::Result<Vec<String>> {
 
     let credentials = load_credentials(&credentials_file)?;
 
-    Ok(credentials.keys().cloned().collect())
+    let mut provider_ids: Vec<String> = credentials.into_keys().collect();
+    provider_ids.sort();
+    Ok(provider_ids)
 }
 
 /// Clears the API key for the specified provider.
@@ -104,6 +107,7 @@ pub fn clear_api_key(provider_id: &str) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let _lock = crate::app_dirs::lock_for_edit(&credentials_file);
     let mut credentials = load_credentials(&credentials_file)?;
 
     if credentials.remove(provider_id).is_some() {
