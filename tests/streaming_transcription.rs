@@ -328,6 +328,8 @@ command = "echo 'action failed' >&2; exit 1"
                 std::future::pending::<()>().await;
             }
             MockDaemonMode::Refuse(kind) => {
+                // As if the model loads first, so that the audio has ended.
+                tokio::time::sleep(Duration::from_millis(200)).await;
                 let refusal = serde_json::json!({"ok": false, "error_kind": kind, "error": format!("mock daemon: {kind}")});
                 write_json_frame(&mut stream, &refusal).await;
                 return;
@@ -757,6 +759,163 @@ command = "echo 'action failed' >&2; exit 1"
             );
             assert_eq!(daemon.recorded.lock().unwrap().pcm_streams[0], pcm);
         }
+    }
+
+    const SAVE_ARGS: [&str; 6] = [
+        "transcribe",
+        "-",
+        "--stream",
+        "--format",
+        "jsonl",
+        "--save-recording",
+    ];
+
+    /// The samples of every saved recording, as s16le bytes.
+    fn saved_audio(env: &TestEnv) -> Vec<Vec<u8>> {
+        let Ok(dir) = std::fs::read_dir(env.data.join("ostt/recordings")) else {
+            return Vec::new();
+        };
+        dir.map(|entry| entry.unwrap().path())
+            .filter(|path| !path.to_str().unwrap().contains("/.ostt-"))
+            .map(|path| {
+                let mut wav = hound::WavReader::open(path).unwrap();
+                assert_eq!((wav.spec().sample_rate, wav.spec().channels), (16_000, 1));
+                wav.samples::<i16>()
+                    .flat_map(|sample| sample.unwrap().to_le_bytes())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_saves_its_audio_when_asked() {
+        let pcm = sample_pcm_bytes(4000);
+        for (mode, args, code, saved) in [
+            (MockDaemonMode::stream(&[], "hej"), &STREAM_ARGS[..], 0, 0),
+            (MockDaemonMode::stream(&[], "hej"), &SAVE_ARGS[..], 0, 1),
+            // Kept for a retry.
+            (
+                MockDaemonMode::ErrorAfterFirstChunk("broke".into()),
+                &SAVE_ARGS[..],
+                1,
+                1,
+            ),
+            (MockDaemonMode::Refuse("busy"), &SAVE_ARGS[..], 1, 1),
+            // The caller passes it again without `--stream`.
+            (
+                MockDaemonMode::Refuse("streaming_not_supported"),
+                &SAVE_ARGS[..],
+                1,
+                0,
+            ),
+        ] {
+            let env = TestEnv::new();
+            let _daemon = env.mock_daemon(mode);
+            let out = env.run(args, &pcm).await;
+            assert_eq!(out.status.code(), Some(code));
+            let audio = saved_audio(&env);
+            assert_eq!(audio.len(), saved);
+            if code == 0 && saved == 1 {
+                assert_eq!(audio[0], pcm);
+            }
+        }
+    }
+
+    /// Ending the audio with a signal is how `mic | ostt transcribe -` stops,
+    /// so it is saved with the text. Ending ostt before that discards it, as
+    /// cancelling a recording does, but not once the audio was complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_stream_saves_only_audio_that_was_complete() {
+        for (close_stdin, signals, saved) in [(false, 1, 1), (false, 2, 0), (true, 1, 1)] {
+            let env = TestEnv::new();
+            let daemon = env.mock_daemon(if signals == 1 && !close_stdin {
+                MockDaemonMode::stream(&[], "hej")
+            } else {
+                MockDaemonMode::NoFinal
+            });
+            let mut child = env.spawn(&SAVE_ARGS);
+            let mut stdin = child.stdin.take();
+            stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&sample_pcm_bytes(1600))
+                .unwrap();
+            if close_stdin {
+                stdin = None;
+                wait_for_daemon(&daemon, |state| state.audio_ended).await;
+            } else if signals == 2 {
+                wait_for_daemon(&daemon, |state| state.audio_frames > 0).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            for signal in 0..signals {
+                if signal == 1 {
+                    wait_for_daemon(&daemon, |state| state.audio_ended).await;
+                }
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+            }
+            wait_exit(&mut child, Duration::from_secs(5)).await;
+            drop(stdin);
+            assert_eq!(saved_audio(&env).len(), saved, "{close_stdin} {signals}");
+        }
+    }
+
+    /// Loading a model can take seconds. Audio that waited in the pipe until
+    /// then filled it, so a microphone writing to it lost what was said next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audio_is_read_and_saved_while_the_stream_opens() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::NoAnswer);
+        let mut child = env.spawn(&SAVE_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        // More than a pipe holds: ten seconds.
+        let pcm = sample_pcm_bytes(160_000);
+        let expected = pcm.clone();
+        let written = tokio::task::spawn_blocking(move || stdin.write_all(&pcm));
+        tokio::time::timeout(Duration::from_secs(3), written)
+            .await
+            .expect("ostt takes the audio without waiting for the model")
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while saved_audio(&env).is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+        let status = wait_exit(&mut child, Duration::from_secs(2)).await;
+        assert_aborted(&mut child, status);
+        assert_eq!(saved_audio(&env), [expected]);
+    }
+
+    /// `ostt transcribe - --stream < long.pcm` must not read it all into memory.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn input_faster_than_the_model_has_to_wait() {
+        let env = TestEnv::new();
+        let _daemon = env.mock_daemon(MockDaemonMode::NoAnswer);
+        let mut child = env.spawn(&STREAM_ARGS);
+        let mut stdin = child.stdin.take().unwrap();
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&written);
+        std::thread::spawn(move || {
+            while stdin.write_all(&[0; 32_000]).is_ok() {
+                counter.fetch_add(32_000, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let so_far = || written.load(std::sync::atomic::Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut before = 0;
+        loop {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(so_far() < 25_000_000, "takes audio without a limit");
+            if so_far() == before && before > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            before = so_far();
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

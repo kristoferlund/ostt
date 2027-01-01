@@ -993,3 +993,33 @@ async fn sigterm_during_transcribe_stdin_removes_temp_audio_file() {
     );
     env.assert_no_leftover_temp_files();
 }
+
+/// Audio on stdin exists nowhere else, so it is saved as it came, before any
+/// conversion, and raw PCM as WAV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcribe_stdin_saves_the_audio_when_asked() {
+    let (ok_url, _) = spawn_mock_transcription_server(false).await;
+    let (fail_url, _) = spawn_mock_transcription_server(true).await;
+    let samples = [1, -2, 3, -4];
+    let wav = build_wav_bytes(16_000, &samples);
+    let pcm = samples_to_s16le(&samples);
+    let ogg = [b"OggS".as_slice(), &[7; 100]].concat();
+    for (args, stdin, name, saved) in [
+        (vec!["-"], &wav, ".wav", &wav),
+        (vec!["-", "--input-format", "s16le"], &pcm, ".wav", &wav),
+        (vec!["-"], &ogg, ".ogg", &ogg),
+        (vec!["-", "-m", "http/fail"], &wav, ".wav", &wav),
+    ] {
+        let env = TestEnv::new(&ok_url, &fail_url);
+        let args = [&["transcribe", "--save-recording"], &args[..]].concat();
+        env.run(&args, Some(stdin)).await;
+        let files: Vec<PathBuf> = std::fs::read_dir(env.data.join("ostt/recordings"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{args:?}");
+        assert!(files[0].to_str().unwrap().ends_with(name), "{files:?}");
+        assert_eq!(&std::fs::read(&files[0]).unwrap(), saved, "{args:?}");
+        env.assert_no_leftover_temp_files();
+    }
+}

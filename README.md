@@ -152,11 +152,12 @@ Each line is a `partial` event with the text so far, followed by one `final` eve
 ostt transcribe meeting.m4a -o meeting.txt
 ostt transcribe - < recording.ogg
 ostt transcribe - --input-format s16le --sample-rate 16000 < audio.pcm
+ostt transcribe memo.wav --save-recording   # Keep the audio for ostt retry and replay
 ostt retry -m whisper/large-v3        # Re-transcribe the last recording with another model
 ostt retry 3 -c                       # Re-transcribe history item 3
 ```
 
-OSTT reads WAV, AIFF, CAF, MP3, FLAC, Ogg Vorbis, Opus, M4A/MP4/MOV (AAC, ALAC), Matroska/WebM and ADTS AAC itself, and decodes and resamples them for local models. It needs no ffmpeg. With ffmpeg installed, it also reads formats such as AMR, WMA and Speex. `ostt retry` sends a recording as it is, so retrying a cloud-model recording (Ogg Opus) on a local model needs `ostt transcribe <file>` instead.
+OSTT reads WAV, AIFF, CAF, MP3, FLAC, Ogg Vorbis, Opus, M4A/MP4/MOV (AAC, ALAC), Matroska/WebM and ADTS AAC itself, and decodes and resamples them for local models. It needs no ffmpeg. With ffmpeg installed, it also reads formats such as AMR, WMA and Speex.
 
 Recordings are saved with their transcripts. `ostt history` browses them and `ostt replay` plays one back.
 

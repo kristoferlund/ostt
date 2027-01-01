@@ -35,6 +35,15 @@ model = "mock"
 [command.mock]
 command = {command_output:?}
 
+[command.cat]
+command = "cat {{audio_path}}"
+
+[command.show-path]
+command = "printf %s $OSTT_AUDIO_PATH"
+
+[command.broken]
+command = "exit 1"
+
 [command.alt-model]
 command = "printf 'alt model output'"
 
@@ -79,6 +88,19 @@ command = "echo 'action broke' >&2; exit 1"
             .env("XDG_STATE_HOME", &self.state)
             .output()
             .unwrap()
+    }
+
+    /// The contents of the saved recordings, except the one every test starts with.
+    fn new_recordings(&self) -> Vec<(String, Vec<u8>)> {
+        let mut found: Vec<_> = std::fs::read_dir(self.data.join("ostt/recordings"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name().into_string().unwrap(), entry.path()))
+            .filter(|(name, _)| name != "ostt-recording-20261203-100000.wav")
+            .map(|(name, path)| (name, std::fs::read(path).unwrap()))
+            .collect();
+        found.sort();
+        found
     }
 
     fn history_text(&self, id: i64) -> String {
@@ -485,4 +507,151 @@ fn action_picker_with_json_format_exits_2_for_all_commands() {
             "stdout should be empty on exit 2 for {args:?}"
         );
     }
+}
+
+/// Apps that record audio themselves pass it to `ostt transcribe`. Without the
+/// audio, `ostt retry` transcribed an older recording than history showed.
+#[test]
+fn a_saved_recording_is_what_retry_transcribes_next() {
+    let env = TestEnv::new("printf 'unused'");
+    std::fs::write(&env.audio, b"spoken words").unwrap();
+    let cat = ["transcribe", audio_arg(&env.audio), "-m", "command/cat"];
+
+    assert!(env.run(&cat).status.success());
+    assert_eq!(env.new_recordings(), [], "audio is only kept when asked");
+
+    let output = env.run(&[&cat[..], &["--save-recording"]].concat());
+    assert_eq!(output.stdout, b"spoken words\n");
+    let saved = env.new_recordings();
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].0.starts_with("ostt-recording-") && saved[0].0.ends_with(".wav"));
+    assert_eq!(saved[0].1, b"spoken words");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = env.data.join("ostt/recordings").join(&saved[0].0);
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The app may delete its own copy.
+    std::fs::remove_file(&env.audio).unwrap();
+    assert_eq!(
+        env.run(&["retry", "-m", "command/cat"]).stdout,
+        b"spoken words\n"
+    );
+}
+
+/// Retrying matters most after a failure, whatever failed.
+#[test]
+fn a_recording_is_saved_even_if_transcription_fails() {
+    for args in [
+        ["-m", "command/broken"],
+        ["-m", "openai/whisper-1"],
+        ["-m", "whisper/not-installed"],
+        ["-p", "no-such-action"],
+    ] {
+        let env = TestEnv::new("printf 'unused'");
+        let audio = audio_arg(&env.audio);
+        let output = env.run(&[&["transcribe", audio, "--save-recording"], &args[..]].concat());
+        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(env.new_recordings().len(), 1, "{args:?}");
+    }
+}
+
+/// Losing the transcript because the audio could not be kept would be worse.
+#[test]
+fn a_recording_that_cannot_be_saved_is_still_transcribed() {
+    let env = TestEnv::new("printf 'words'");
+    let recordings = env.data.join("ostt/recordings");
+    std::fs::remove_dir_all(&recordings).unwrap();
+    std::fs::write(&recordings, b"not a folder").unwrap();
+    let output = env.run(&["transcribe", audio_arg(&env.audio), "--save-recording"]);
+    assert_eq!(output.stdout, b"words\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Warning: Could not save the recording"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn junk_is_not_saved_and_odd_extensions_are_dropped() {
+    let env = TestEnv::new("printf 'words'");
+    for (name, content, saved) in [
+        ("empty.wav", &b""[..], 0),
+        ("odd.w v\n", b"x", 1),
+        ("none", b"x", 2),
+    ] {
+        let file = env.root.path().join(name);
+        std::fs::write(&file, content).unwrap();
+        env.run(&["transcribe", audio_arg(&file), "--save-recording"]);
+        let names = env.new_recordings();
+        assert_eq!(names.len(), saved, "{name:?}");
+        assert!(names.iter().all(|(name, _)| name.ends_with(".audio")));
+    }
+}
+
+/// Another ostt may prune the copy before this one reads it, so the original
+/// is transcribed, unless reading it for the copy used it up.
+#[cfg(unix)]
+#[test]
+fn the_original_is_transcribed_unless_it_can_only_be_read_once() {
+    let env = TestEnv::new("printf 'unused'");
+    let args = ["--save-recording", "-m"];
+    let original = audio_arg(&env.audio);
+    let output = env.run(&[&["transcribe", original], &args[..], &["command/show-path"]].concat());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), original);
+
+    let fifo = env.root.path().join("fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let target = fifo.clone();
+    let writer = std::thread::spawn(move || std::fs::write(target, b"once"));
+    let fifo = audio_arg(&fifo);
+    let output = env.run(&[&["transcribe", fifo], &args[..], &["command/cat"]].concat());
+    assert_eq!(output.stdout, b"once\n");
+    writer.join().unwrap().unwrap();
+}
+
+#[test]
+fn leftovers_of_an_interrupted_save_are_removed_later() {
+    let env = TestEnv::new("printf 'words'");
+    let dir = env.data.join("ostt/recordings");
+    let hour = std::time::Duration::from_secs(3600);
+    for (name, age) in [(".ostt-keep-old", 2 * hour), (".ostt-keep-new", hour / 2)] {
+        let file = std::fs::File::create(dir.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    env.run(&["transcribe", audio_arg(&env.audio), "--save-recording"]);
+    assert!(!dir.join(".ostt-keep-old").exists());
+    assert!(dir.join(".ostt-keep-new").exists());
+}
+
+/// The ten newest recordings are kept, and the one being transcribed is one of
+/// them even if it is a copy of the oldest.
+#[test]
+fn saving_prunes_old_recordings_but_not_the_one_in_use() {
+    let env = TestEnv::new("printf 'unused'");
+    let dir = env.data.join("ostt/recordings");
+    let oldest = dir.join("ostt-recording-20261203-100000.wav");
+    for i in 1..10 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(
+            dir.join(format!("ostt-recording-20261203-10000{i}.wav")),
+            b"x",
+        )
+        .unwrap();
+    }
+    let output = env.run(&[
+        "transcribe",
+        audio_arg(&oldest),
+        "--save-recording",
+        "-m",
+        "command/cat",
+    ]);
+    assert_eq!(output.stdout, b"fake audio\n");
+    assert!(!oldest.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 10);
 }

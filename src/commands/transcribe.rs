@@ -6,6 +6,7 @@
 
 use super::output;
 use crate::process;
+use crate::recording::storage;
 use crate::transcription::engine::PartialTranscript;
 use crate::{config, history, transcription};
 use serde::Serialize;
@@ -64,6 +65,13 @@ impl Drop for TrackedTempPath {
                 guard.swap_remove(pos);
             }
         }
+    }
+}
+
+fn in_same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a.parent() == b.parent(),
+        _ => false,
     }
 }
 
@@ -141,18 +149,74 @@ fn write_stream_final(result: &output::TranscriptionResult) -> anyhow::Result<()
 /// Smaller pipe writes (e.g. 20 ms = 640 bytes) are delivered immediately by `read()`.
 const STREAM_STDIN_CHUNK_BYTES: usize = 3200;
 
+/// How much audio may wait for the model, such as while it loads: ten minutes
+/// of full chunks, 19 MB. Input that is faster than that has to wait.
+const STREAM_QUEUE_CHUNKS: usize = 6000;
+
 /// How far the audio on stdin has got. A signal ends the audio only while it
 /// is arriving; before the first audio or after its end, it ends ostt.
 #[derive(Default)]
 struct StdinAudio {
+    /// Whether the model takes audio. It is read before that, or a microphone
+    /// would stall on a full pipe while the model loads.
+    opened: AtomicBool,
     started: AtomicBool,
     ended: AtomicBool,
+    kept: Mutex<KeptAudio>,
+}
+
+#[derive(Default)]
+struct KeptAudio {
+    /// The audio so far, if it is still to be saved.
+    pcm: Option<Vec<u8>>,
+    saved: Option<PathBuf>,
 }
 
 impl StdinAudio {
     fn is_arriving(&self) -> bool {
-        self.started.load(Ordering::SeqCst) && !self.ended.load(Ordering::SeqCst)
+        self.opened.load(Ordering::SeqCst)
+            && self.started.load(Ordering::SeqCst)
+            && !self.ended.load(Ordering::SeqCst)
     }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, KeptAudio> {
+        self.kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Saves the audio, unless that is done or there is none.
+    fn save(&self) {
+        let mut kept = self.kept();
+        if let Some(pcm) = kept.pcm.take().filter(|pcm| !pcm.is_empty()) {
+            kept.saved = saved_or_warn(storage::keep_pcm(&pcm, DEFAULT_PCM_SAMPLE_RATE));
+        }
+    }
+
+    /// Keeps nothing, not even audio that is saved already.
+    fn discard(&self) {
+        let mut kept = self.kept();
+        kept.pcm = None;
+        if let Some(path) = kept.saved.take() {
+            if let Err(err) = std::fs::remove_file(&path) {
+                tracing::warn!("Failed to delete {}: {err}", path.display());
+            }
+        }
+    }
+}
+
+/// The saved recording. Failing to save one is only a warning: losing the
+/// transcript as well would be worse.
+fn saved_or_warn(saved: anyhow::Result<PathBuf>) -> Option<PathBuf> {
+    saved
+        .inspect_err(|err| {
+            let message = format!("Could not save the recording: {err:#}");
+            tracing::warn!("{message}");
+            if !crate::error::json_errors_enabled() {
+                eprintln!("Warning: {message}");
+            }
+        })
+        .ok()
 }
 
 fn read_s16le_stream<R: Read>(
@@ -188,6 +252,9 @@ fn read_s16le_stream<R: Read>(
         }
         if !out.is_empty() {
             progress.started.store(true, Ordering::SeqCst);
+            if let Some(pcm) = &mut progress.kept().pcm {
+                pcm.extend_from_slice(&out);
+            }
             if tx.blocking_send(PcmStreamItem::Bytes(out)).is_err() {
                 return;
             }
@@ -208,6 +275,8 @@ fn read_s16le_stream<R: Read>(
         );
     }
 
+    // Complete, so it is kept even if ostt is ended while the model finishes.
+    progress.save();
     let _ = tx.blocking_send(PcmStreamItem::Eof);
 }
 
@@ -218,12 +287,24 @@ fn read_s16le_stream<R: Read>(
 /// While audio arrives, the first SIGINT, SIGTERM or SIGHUP ends the audio as
 /// EOF does, and a second one ends ostt. A signal while the stream opens,
 /// before any audio, or while the final text is being made ends ostt at once.
+///
+/// With `save_recording`, the audio is saved once it is complete or the stream
+/// has finished or failed, but not if ostt is ended before that or the model
+/// turns out not to stream.
 async fn stream_stdin(
     config: &transcription::TranscriptionConfig,
+    save_recording: bool,
 ) -> anyhow::Result<(String, u64)> {
     tracing::info!("Streaming raw s16le PCM audio from stdin ({DEFAULT_PCM_SAMPLE_RATE} Hz, mono)");
-    let (pcm_tx, pcm_rx) = tokio::sync::mpsc::channel(32);
-    let progress = Arc::new(StdinAudio::default());
+    let (pcm_tx, pcm_rx) = tokio::sync::mpsc::channel(STREAM_QUEUE_CHUNKS);
+    let progress = Arc::new(StdinAudio {
+        kept: Mutex::new(KeptAudio {
+            pcm: save_recording.then(Vec::new),
+            saved: None,
+        }),
+        ..StdinAudio::default()
+    });
+    let reader_progress = Arc::clone(&progress);
     #[cfg(unix)]
     let signals = tokio::spawn(end_audio_on_signal(
         crate::process::group::EndSignals::register()?,
@@ -232,15 +313,16 @@ async fn stream_stdin(
     ));
 
     let streamed = async {
-        let session = crate::transcription::api::local::open_stream(config)
-            .await
-            .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
         // A detached OS thread rather than `spawn_blocking`: `#[tokio::main]`
         // waits for blocking tasks on shutdown, and stdin may never close.
         std::thread::Builder::new()
             .name("ostt-stdin-pcm".to_string())
-            .spawn(move || read_s16le_stream(std::io::stdin().lock(), pcm_tx, &progress))
+            .spawn(move || read_s16le_stream(std::io::stdin().lock(), pcm_tx, &reader_progress))
             .map_err(|err| anyhow::anyhow!("Failed to spawn stdin audio reader thread: {err}"))?;
+        let session = crate::transcription::api::local::open_stream(config)
+            .await
+            .map_err(|err| anyhow::Error::new(crate::error::ProviderError(err)))?;
+        progress.opened.store(true, Ordering::SeqCst);
 
         let mut stdout = tokio::io::stdout();
         session
@@ -259,6 +341,16 @@ async fn stream_stdin(
     // From here on, a signal ends ostt as usual.
     #[cfg(unix)]
     signals.abort();
+    match &streamed {
+        // The caller is expected to pass the audio again without `--stream`,
+        // which would save it twice.
+        Err(err)
+            if crate::error::classify(err) == crate::error::ErrorKind::StreamingNotSupported =>
+        {
+            progress.discard();
+        }
+        _ => progress.save(),
+    }
     let streamed = streamed?;
     Ok((streamed.text, output::elapsed_ms(streamed.audio_ended)))
 }
@@ -311,9 +403,10 @@ async fn transcribe(
     tracing::info!("=== ostt Transcribe Command ===");
 
     let TranscribeOptions {
-        file,
+        mut file,
         input_format,
         sample_rate,
+        save_recording,
         stream,
         clipboard,
         paste,
@@ -328,6 +421,18 @@ async fn transcribe(
     // Argument combinations, e.g. the action picker with JSON output, are
     // rejected with the command line (`validate_cli`).
     let from_stdin = file == Path::new("-");
+
+    // Before anything else can fail, so that it can be retried. Raw PCM and
+    // stdin are saved once they are read.
+    if save_recording && !from_stdin && input_format.is_none() && file.exists() {
+        if let Some(copy) = saved_or_warn(storage::keep_file(&file)) {
+            // The original may be gone: read up if it is a pipe, or pruned if
+            // it is a recording itself. Otherwise another ostt may prune the copy.
+            if !file.is_file() || in_same_folder(&file, &copy) {
+                file = copy;
+            }
+        }
+    }
 
     process::check_requested_action(&config_data.process, process.as_deref())?;
 
@@ -351,46 +456,29 @@ async fn transcribe(
 
     let context = transcription::build_context(config_data, model_override, param_overrides)?;
 
-    // Local models need a 16 kHz mono 16-bit PCM WAV. Stdin, raw PCM, and audio
-    // files in any other format go through a temporary file (decoded by OSTT, or
-    // by ffmpeg for formats OSTT does not read), so `ostt transcribe clip.mp3` and `ostt transcribe - < clip.mp3`
-    // behave the same.
-    let is_local = context.config.provider.is_local();
-    let convert_file_for_local =
-        !from_stdin && input_format.is_none() && is_local && !is_ready_local_wav(&file);
-    let use_temp_audio = from_stdin || input_format.is_some() || convert_file_for_local;
-
     // Fail fast if a local model is not downloaded, before blocking on stdin or
     // converting audio. Checked for every local input so the error is the same
     // whichever way the audio arrives.
-    if is_local {
+    if context.config.provider.is_local() {
         crate::transcription::local_models::resolve_installed_model_path(
             &context.selected_model.model_id,
         )?;
     }
 
     let (text, transcription_ms) = if stream {
-        stream_stdin(&context.config).await?
-    } else if use_temp_audio {
+        stream_stdin(&context.config, save_recording).await?
+    } else if from_stdin || input_format.is_some() {
         prepare_and_transcribe_temp_audio(
             &context.config,
             file,
             from_stdin,
             input_format,
             sample_rate,
+            save_recording,
         )
         .await?
     } else {
-        tracing::info!("Transcribing file: {}", file.display());
-        tracing::debug!("Starting transcription...");
-        let transcription_started = std::time::Instant::now();
-        let text = transcription::transcribe(&context.config, &file)
-            .await
-            .map_err(|e| {
-                tracing::error!("Transcription failed: {e}");
-                anyhow::Error::new(crate::error::ProviderError(e))
-            })?;
-        (text, output::elapsed_ms(transcription_started))
+        transcribe_file(&context.config, file).await?
     };
 
     let raw_text = crate::text::apply_replace(text.trim(), &config_data.text.replace)?;
@@ -435,12 +523,39 @@ async fn transcribe(
     )
 }
 
+/// Transcribes an audio file, returning the text and how long that took.
+///
+/// Local models need a 16 kHz mono 16-bit PCM WAV. Any other format goes
+/// through a temporary file, decoded by OSTT, or by ffmpeg for formats OSTT
+/// does not read.
+pub(super) async fn transcribe_file(
+    config: &transcription::TranscriptionConfig,
+    file: PathBuf,
+) -> Result<(String, u64), anyhow::Error> {
+    if config.provider.is_local() && !is_ready_local_wav(&file) {
+        // Converting can take a while.
+        crate::transcription::local_models::resolve_installed_model_path(&config.model_id)?;
+        return prepare_and_transcribe_temp_audio(config, file, false, None, None, false).await;
+    }
+    tracing::info!("Transcribing file: {}", file.display());
+    tracing::debug!("Starting transcription...");
+    let transcription_started = std::time::Instant::now();
+    let text = transcription::transcribe(config, &file)
+        .await
+        .map_err(|e| {
+            tracing::error!("Transcription failed: {e}");
+            anyhow::Error::new(crate::error::ProviderError(e))
+        })?;
+    Ok((text, output::elapsed_ms(transcription_started)))
+}
+
 async fn prepare_and_transcribe_temp_audio(
     config: &transcription::TranscriptionConfig,
     file: PathBuf,
     from_stdin: bool,
     input_format: Option<AudioInputFormat>,
     sample_rate: Option<u32>,
+    save_recording: bool,
 ) -> Result<(String, u64), anyhow::Error> {
     #[cfg(unix)]
     let ending = crate::process::group::EndSignals::register()?;
@@ -452,6 +567,7 @@ async fn prepare_and_transcribe_temp_audio(
             input_format,
             sample_rate,
             config.provider.is_local(),
+            save_recording,
         )
         .await?;
 
@@ -498,6 +614,7 @@ async fn prepare_temp_audio_input(
     input_format: Option<AudioInputFormat>,
     sample_rate: Option<u32>,
     is_local_provider: bool,
+    save_recording: bool,
 ) -> Result<TrackedTempPath, anyhow::Error> {
     let temp_path = match (from_stdin, input_format) {
         (true, None) => {
@@ -561,6 +678,10 @@ async fn prepare_temp_audio_input(
             return convert_to_local_wav(&file, &runtime_dir).await;
         }
     };
+
+    if save_recording {
+        saved_or_warn(storage::keep_file(temp_path.path()));
+    }
 
     // Local models require a complete 16 kHz mono 16-bit PCM WAV. If the stdin/PCM
     // input is already in that format (e.g. default 16 kHz s16le or a complete
@@ -929,6 +1050,7 @@ pub struct TranscribeOptions<'a> {
     pub file: PathBuf,
     pub input_format: Option<AudioInputFormat>,
     pub sample_rate: Option<u32>,
+    pub save_recording: bool,
     pub stream: bool,
     pub clipboard: bool,
     pub paste: bool,
@@ -1275,9 +1397,10 @@ mod tests {
         assert!(!is_ready_local_wav(&source));
 
         let converted_path = {
-            let converted = prepare_temp_audio_input(source.clone(), false, None, None, true)
-                .await
-                .expect("the file converts to 16 kHz mono WAV");
+            let converted =
+                prepare_temp_audio_input(source.clone(), false, None, None, true, false)
+                    .await
+                    .expect("the file converts to 16 kHz mono WAV");
             assert!(is_ready_local_wav(converted.path()));
             assert_ne!(converted.path(), source.as_path());
             converted.path().to_path_buf()
