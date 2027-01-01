@@ -394,10 +394,13 @@ enum Commands {
     /// Shows the action picker if no action is specified.
     ///
     #[command(
-        after_help = "EXAMPLES:\n    ostt process                      Process most recent, show picker\n    ostt process clean                Process most recent with the clean action\n    ostt process 5                    Process #5, show picker\n    ostt process 5 clean -c           Process #5 with clean, copy to clipboard\n    ostt process - clean              Process text read from stdin\n    ostt process list                 List configured actions"
+        after_help = "EXAMPLES:\n    ostt process                      Process most recent, show picker\n    ostt process clean                Process most recent with the clean action\n    ostt process 5                    Process #5, show picker\n    ostt process 5 clean -c           Process #5 with clean, copy to clipboard\n    ostt process - clean              Process text read from stdin\n    ostt process list                 List configured actions\n    ostt process add clean clean.toml Add the action in clean.toml as 'clean'\n    ostt process show clean           Show an action as JSON"
     )]
-    #[command(visible_alias = "p")]
+    #[command(visible_alias = "p", args_conflicts_with_subcommands = true)]
     Process {
+        #[command(subcommand)]
+        command: Option<ProcessCommand>,
+
         /// History index, action ID, or - to read the text from stdin (then
         /// ACTION is required)
         #[arg(value_name = "INDEX_OR_ACTION")]
@@ -574,6 +577,32 @@ enum KeywordCommand {
     Remove {
         #[arg(value_name = "KEYWORD", required = true)]
         keywords: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProcessCommand {
+    /// Add a processing action to ostt.toml
+    ///
+    /// The definition has the keys of a [process.actions.<id>] table in
+    /// ostt.toml, as TOML without that header or as JSON.
+    Add {
+        /// ID of the action, as in `ostt process <ID>`
+        #[arg(value_name = "ID")]
+        id: String,
+
+        /// File with the definition; stdin if it is left out or -
+        #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
+        file: Option<PathBuf>,
+
+        /// Replace the action if it already exists
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Show an action's definition as JSON, which `add` reads
+    Show {
+        #[arg(value_name = "ID")]
+        id: String,
     },
 }
 
@@ -1424,6 +1453,14 @@ pub async fn run() -> Result<(), anyhow::Error> {
         }) => commands::handle_list_devices()?,
         Some(Commands::Config { .. }) => unreachable!("handled before logging setup"),
         Some(Commands::Paste) => crate::paste::handle_paste_command(&config_data.output.paste)?,
+        Some(Commands::Process {
+            command: Some(ProcessCommand::Add { id, file, replace }),
+            ..
+        }) => commands::process::handle_process_add(&id, file.as_deref(), replace)?,
+        Some(Commands::Process {
+            command: Some(ProcessCommand::Show { id }),
+            ..
+        }) => commands::process::handle_process_show(&config_data, &id)?,
         Some(Commands::Process {
             index_or_action,
             action,

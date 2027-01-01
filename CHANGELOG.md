@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `ostt transcribe --save-recording` keeps a copy of the audio with OSTT's recordings, where `ostt retry` and `ostt replay` find it. It is for apps that record audio themselves, such as the dictation plugins: until now `ostt retry` picked an older recording than the one on top in `ostt history`. It works for files, stdin and `--stream`, and the audio is kept even if the model then fails to transcribe it.
+- `ostt process add <id> [file]` adds a processing action to `ostt.toml` from TOML or JSON in a file or on stdin, and `--replace` changes one that exists. The rest of the file stays as it is, and nothing is written if the action would not work. `ostt process show <id>` prints an action as JSON. With these, the dictation plugins no longer edit `ostt.toml` themselves. An action called `add` or `show` now has to be run with `ostt process 1 add`.
 
 ### Changed
 

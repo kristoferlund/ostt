@@ -172,7 +172,10 @@ ostt process clean                        # Process the latest transcript
 ostt process 3 clean -o notes.md         # Process history item 3
 ostt process clean --attach screen.png    # Send an image to the AI action too
 echo "some text" | ostt process - clean   # Process text from stdin
+ostt process add clean clean.toml         # Add an action to ostt.toml from a file
 ```
+
+`ostt process add` is for programs that set up actions, or to share them. It reads the keys of a `[process.actions.<id>]` table as TOML or JSON, from a file or stdin, and leaves the rest of `ostt.toml` as it is. `--replace` changes an action that exists, and `ostt process show <id>` prints one as JSON.
 
 An action runs either a bash command or an AI agent you already use: Claude Code, Codex, OpenCode, Gemini CLI, GitHub Copilot, Cursor and others (`ostt agent list` shows which are installed). Agents run with their tools switched off, in an empty working directory. If an action fails, the unprocessed transcript is delivered instead, so the words are never lost. See [Processing Actions](https://ostt.ai/guide/processing).
 
@@ -189,6 +192,7 @@ An action runs either a bash command or an AI agent you already use: Claude Code
 | `ostt daemon` | Keep the active local model loaded; `start`, `stop`, `restart`, `status`, `install`, `uninstall` |
 | `ostt history` | Browse transcription history |
 | `ostt process [N] [ACTION]` | Run a processing action on a transcript, or on stdin with `-` |
+| `ostt process add`, `show`, `list` | Add a processing action, show one or list them |
 | `ostt agent` | List the AI agents processing actions can run, and their models |
 | `ostt keyword` | Manage keywords that improve recognition of names and terms |
 | `ostt replace` | Manage find-and-replace rules applied to every transcript |

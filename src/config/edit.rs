@@ -200,6 +200,71 @@ pub(crate) fn set_replace_rules(
     Ok(())
 }
 
+/// Sets `[process.actions.<id>]` to `definition`. An action that is there
+/// already is an error without `replace`; with it, only the keys that differ
+/// change, so the comments and layout of the others stay.
+pub(crate) fn set_process_action(
+    doc: &mut DocumentMut,
+    id: &str,
+    mut definition: Table,
+    replace: bool,
+) -> anyhow::Result<()> {
+    if let Some(mut inputs) = definition.remove("inputs") {
+        inputs.make_value();
+        if let Some(array) = inputs.as_array_mut() {
+            one_per_line(array);
+        }
+        // Anew, as its key is still laid out as a table header.
+        definition.insert("inputs", inputs);
+    }
+    let actions = table_mut(doc, "process", true)?
+        .entry("actions")
+        .or_insert_with(|| {
+            let mut table = Table::new();
+            table.set_implicit(true);
+            Item::Table(table)
+        })
+        .as_table_mut()
+        .context("'process.actions' in ostt.toml must hold a [process.actions.<id>] table for each action; edit it by hand")?;
+    if actions.contains_key(id) && !replace {
+        anyhow::bail!("Process action '{id}' already exists. Use --replace to change it.");
+    }
+    let Some(existing) = actions.get_mut(id).and_then(Item::as_table_mut) else {
+        actions.insert(id, Item::Table(definition));
+        return Ok(());
+    };
+    existing.retain(|key, _| definition.contains_key(key));
+    for (key, item) in definition {
+        let Ok(new) = item.into_value() else {
+            continue;
+        };
+        let same = existing
+            .get(&key)
+            .and_then(Item::as_value)
+            .is_some_and(|old| plain_value(old) == plain_value(&new));
+        if !same {
+            set_value(existing, &key, new);
+        }
+    }
+    Ok(())
+}
+
+/// The value without its formatting, to compare.
+fn plain_value(value: &Value) -> Option<toml::Table> {
+    format!("value = {}", value.clone().decorated("", ""))
+        .parse()
+        .ok()
+}
+
+fn one_per_line(array: &mut Array) {
+    for value in array.iter_mut() {
+        value.decor_mut().set_prefix("\n  ");
+        value.decor_mut().set_suffix("");
+    }
+    array.set_trailing("\n");
+    array.set_trailing_comma(true);
+}
+
 fn set_string(table: &mut Table, key: &str, new: &str) {
     set_value(table, key, new.into());
 }
