@@ -6,6 +6,7 @@
 use indexmap::IndexMap;
 
 use super::agents::{AgentError, UserAgents};
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -361,11 +362,11 @@ pub enum ActionDetails {
         inputs: Vec<ActionInput>,
         /// Override the program path (e.g., "/usr/local/bin/claude" instead of "claude").
         /// Defaults to the program in the agent's command.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_binary: Option<String>,
         /// Extra CLI arguments appended after the required ones.
         /// Allows pro users to pass additional flags without modifying OSTT.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_args: Option<Vec<String>>,
         /// How long the agent may take, in seconds (default 300).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,11 +405,11 @@ pub struct ProcessConfig {
     pub agents: UserAgents,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ProcessActionConfig {
     /// Human-readable display name (shown in action picker)
     name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     /// Action type and its type-specific configuration.
     #[serde(flatten)]
@@ -545,6 +546,91 @@ impl Serialize for ProcessConfig {
         }
         .serialize(serializer)
     }
+}
+
+/// Adds the action `id` to `ostt.toml`, or with `replace` changes the one that
+/// is there. `definition` holds the keys of its table, as TOML or JSON.
+///
+/// The config is written only if it loads with the action in it.
+pub fn add_process_action(id: &str, definition: &str, replace: bool) -> anyhow::Result<()> {
+    check_new_action_id(id)?;
+    let table = parse_action_definition(definition)?;
+    super::edit::edit_config_file(|doc| {
+        super::edit::set_process_action(doc, id, table, replace)?;
+        let config: OsttConfig = toml::from_str(&doc.to_string())?;
+        let action = config
+            .process
+            .get_action(id)
+            .with_context(|| format!("Process action '{id}' could not be added"))?;
+        action.validate().map_err(|err| anyhow::anyhow!("{err}"))?;
+        if let ActionDetails::Ai {
+            tool: Some(tool), ..
+        } = &action.details
+        {
+            config.process.agents.resolve(tool)?;
+        }
+        Ok(())
+    })
+}
+
+/// The action `id` as JSON, which [`add_process_action`] reads. It comes from
+/// the file, as a loaded action has the defaults of `[process]` filled in.
+pub fn show_process_action(id: &str) -> anyhow::Result<Option<String>> {
+    let config: toml::Table = fs::read_to_string(get_config_path()?)?.parse()?;
+    let Some(action) = config
+        .get("process")
+        .and_then(|process| process.get("actions"))
+        .and_then(|actions| actions.get(id))
+    else {
+        return Ok(None);
+    };
+    let action: ProcessActionConfig = action
+        .clone()
+        .try_into()
+        .with_context(|| format!("Process action '{id}' is not valid"))?;
+    Ok(Some(serde_json::to_string_pretty(&action)?))
+}
+
+/// `ostt process <ID>` must run the action, not mean something else.
+fn check_new_action_id(id: &str) -> anyhow::Result<()> {
+    let plain = id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'));
+    if !plain || !id.starts_with(|ch: char| ch.is_ascii_alphanumeric()) {
+        anyhow::bail!("'{id}' is not a valid action ID: use letters, digits, '-' and '_'.");
+    }
+    if id.chars().all(|ch| ch.is_ascii_digit()) {
+        anyhow::bail!("'{id}' is not a valid action ID: a number means a history entry.");
+    }
+    if matches!(id, "list" | "add" | "show" | "help") {
+        anyhow::bail!("'{id}' is not a valid action ID: it is a command of 'ostt process'.");
+    }
+    Ok(())
+}
+
+/// The definition as it goes in the config, with its keys in a fixed order.
+fn parse_action_definition(definition: &str) -> anyhow::Result<toml_edit::Table> {
+    let given: toml::Table = if definition.trim_start().starts_with('{') {
+        serde_json::from_str(definition).context("The action is not valid JSON")?
+    } else {
+        definition.parse().context("The action is not valid TOML")?
+    };
+    let action: ProcessActionConfig = toml::Value::Table(given.clone())
+        .try_into()
+        .map_err(|err| anyhow::anyhow!("The action is not valid: {err}"))?;
+    let text = toml::to_string_pretty(&action)?;
+    // Serde ignores keys it does not know, such as a misspelled one.
+    let understood: toml::Table = text.parse()?;
+    if let Some((key, _)) = given
+        .iter()
+        .find(|(key, value)| understood.get(*key) != Some(*value))
+    {
+        if understood.contains_key(key) {
+            anyhow::bail!("The action is not valid: OSTT does not know everything in '{key}'.");
+        }
+        anyhow::bail!("The action is not valid: unknown key '{key}'.");
+    }
+    Ok(text.parse::<toml_edit::DocumentMut>()?.into_table())
 }
 
 impl ProcessAction {

@@ -26,4 +26,7 @@ pub use selection::{
     save_selected_model, SelectedModel,
 };
 
-pub use file::{is_local_transcription_audio_compatible, resolve_output_format, save_config};
+pub use file::{
+    add_process_action, is_local_transcription_audio_compatible, resolve_output_format,
+    save_config, show_process_action,
+};

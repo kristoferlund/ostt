@@ -9,6 +9,8 @@ use crate::history::HistoryManager;
 use crate::keywords;
 use crate::process;
 
+use anyhow::Context;
+
 use std::io::Read;
 
 /// Where `ostt process` gets the text it processes.
@@ -195,6 +197,29 @@ pub fn handle_process_list(
         println!("{} — {}", action.id, action.name);
     }
 
+    Ok(())
+}
+
+/// Adds the action defined in `file`, or on stdin, to `ostt.toml`.
+pub fn handle_process_add(
+    id: &str,
+    file: Option<&std::path::Path>,
+    replace: bool,
+) -> Result<(), anyhow::Error> {
+    let definition = match file.filter(|file| *file != std::path::Path::new("-")) {
+        Some(file) => std::fs::read_to_string(file)
+            .with_context(|| format!("Could not read {}", file.display()))?,
+        None => std::io::read_to_string(std::io::stdin().lock())
+            .context("Could not read the action from stdin")?,
+    };
+    config::add_process_action(id, &definition, replace)
+}
+
+pub fn handle_process_show(id: &str) -> Result<(), anyhow::Error> {
+    let action = config::show_process_action(id)?.ok_or_else(|| {
+        anyhow::anyhow!("Unknown action '{id}'. Use 'ostt process list' to see available actions.")
+    })?;
+    println!("{action}");
     Ok(())
 }
 
