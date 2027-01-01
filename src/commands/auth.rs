@@ -339,6 +339,8 @@ mod tests {
         });
         let saved = config::get_authorized_providers().expect("list providers");
         assert_eq!(saved.len(), 40, "{saved:?}");
+        // `auth list` prints them in this order, the same on every run.
+        assert!(saved.is_sorted(), "{saved:?}");
     }
 
     #[test]

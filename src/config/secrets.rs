@@ -72,7 +72,7 @@ pub fn get_api_key(provider_id: &str) -> anyhow::Result<Option<String>> {
     Ok(credentials.get(provider_id).cloned())
 }
 
-/// Returns all available provider IDs that have API keys saved.
+/// Returns all available provider IDs that have API keys saved, sorted.
 ///
 /// # Errors
 /// - If the secrets directory cannot be determined
@@ -88,7 +88,9 @@ pub fn get_authorized_providers() -> anyhow::Result<Vec<String>> {
 
     let credentials = load_credentials(&credentials_file)?;
 
-    Ok(credentials.keys().cloned().collect())
+    let mut provider_ids: Vec<String> = credentials.into_keys().collect();
+    provider_ids.sort();
+    Ok(provider_ids)
 }
 
 /// Clears the API key for the specified provider.
