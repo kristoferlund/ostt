@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt auth logout` keeps a model of another provider that was selected while it waited for confirmation.
 - `ostt auth` no longer hides an error, and reports success, because its message contains the word "cancelled".
 - `-c`, `--paste`, `-o` and `-p` also work before `ostt transcribe` and `ostt retry`, and the first three before `ostt process`. They were silently ignored there.
+- Replace rules that start or end with a sign or space also match directly next to a word, such as `.net` in `asp.net` or `" comma"` in `hello comma`. A rule for a lone sign, such as `"-"`, now also matches inside `well-known`.
 
 ## 0.0.40 - 2026-12-08
 
