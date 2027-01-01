@@ -18,18 +18,16 @@ pub(crate) fn save_recording(
         .context("failed to get recordings directory")?
         .join(&filename);
 
-    audio_recorder
-        .stop_recording(Some(filepath.clone()), &plan)
+    let saved = audio_recorder
+        .stop_recording(Some(filepath), &plan)
         .inspect_err(|e| {
             tracing::error!("Failed to save recording: {}", e);
         })
         .context("failed to stop recorder and encode audio")?;
 
-    if !filepath.exists() {
-        tracing::warn!("Recording stopped before any audio was captured");
-        return Ok(None);
+    match &saved {
+        Some(filepath) => tracing::info!("Recording saved to: {}", filepath.display()),
+        None => tracing::warn!("Recording stopped before any audio was captured"),
     }
-
-    tracing::info!("Recording saved to: {}", filepath.display());
-    Ok(Some(filepath))
+    Ok(saved)
 }

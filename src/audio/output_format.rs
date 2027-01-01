@@ -213,6 +213,8 @@ fn ffmpeg_extension(output_format: &str) -> &str {
         "flac" => "flac",
         "aac" | "libfdk_aac" | "alac" => "m4a",
         codec if codec.starts_with("pcm_") => "wav",
+        // Not a codec; the slash would name a folder.
+        codec if codec.contains('/') => "mp3",
         codec => codec,
     }
 }
