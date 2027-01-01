@@ -100,8 +100,9 @@ impl KeywordsManager {
     /// # Errors
     /// - If loading or saving fails
     pub fn add_keyword(&mut self, keyword: String) -> Result<()> {
+        let keyword = keyword.trim().to_string();
         self.edit_keywords(|keywords| {
-            if !keywords.contains(&keyword) {
+            if !keyword.is_empty() && !keywords.contains(&keyword) {
                 keywords.push(keyword);
             }
             Ok(())
@@ -118,7 +119,7 @@ impl KeywordsManager {
     /// - If loading or saving fails
     pub fn remove_keyword(&mut self, keyword: &str) -> Result<()> {
         self.edit_keywords(|keywords| {
-            if let Some(index) = keywords.iter().position(|saved| saved == keyword) {
+            if let Some(index) = keywords.iter().position(|saved| saved == keyword.trim()) {
                 keywords.remove(index);
             }
             Ok(())
@@ -213,6 +214,28 @@ mod tests {
             });
             let keywords = KeywordsManager::new(dir).unwrap().load_keywords().unwrap();
             assert_eq!(keywords.len(), 40, "{keywords:?}");
+        });
+    }
+
+    /// The saved list is trimmed when it is read, so a word with spaces
+    /// around it is the same word.
+    #[test]
+    fn keywords_are_trimmed_before_they_are_compared() {
+        with_config_dir(|dir| {
+            fs::write(dir.join("ostt.toml"), CONFIG).unwrap();
+            let mut manager = KeywordsManager::new(dir).unwrap();
+            manager.add_keyword("api".to_string()).unwrap();
+            manager.add_keyword("  api ".to_string()).unwrap();
+            manager.add_keyword("  ".to_string()).unwrap();
+            assert_eq!(manager.load_keywords().unwrap(), ["api"]);
+            let content = fs::read_to_string(dir.join("ostt.toml")).unwrap();
+            assert!(
+                content.contains("keywords = [\n    \"api\",\n]"),
+                "{content}"
+            );
+
+            manager.remove_keyword(" api ").unwrap();
+            assert!(manager.load_keywords().unwrap().is_empty());
         });
     }
 

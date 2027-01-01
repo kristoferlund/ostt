@@ -46,7 +46,10 @@ pub fn handle_keyword_remove(keywords_to_remove: Vec<String>) -> Result<()> {
     let manager = KeywordsManager::new(&crate::app_dirs::config_dir())?;
     manager.edit_keywords(|keywords| {
         for keyword in &keywords_to_remove {
-            let Some(index) = keywords.iter().position(|candidate| candidate == keyword) else {
+            let Some(index) = keywords
+                .iter()
+                .position(|candidate| candidate == keyword.trim())
+            else {
                 anyhow::bail!("Keyword not found: {keyword}");
             };
             keywords.remove(index);
