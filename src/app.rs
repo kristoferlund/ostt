@@ -1298,9 +1298,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
             };
 
             if let Err(e) = result {
-                // Check if it's a cancellation error (cliclack already displayed the message)
-                let err_msg = e.to_string();
-                if err_msg.contains("cancelled") || err_msg.contains("interrupted") {
+                if commands::auth::is_cancelled(&e) {
                     // Silent exit - cliclack already showed "Operation cancelled"
                     return Ok(());
                 } else {

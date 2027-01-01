@@ -20,11 +20,18 @@ fn ignore_ctrl_c() -> std::io::Result<()> {
 /// cancellation, which ends quietly; without a terminal to ask in nothing was
 /// done, and a script must be told so.
 fn prompt_error(what: &str, error: std::io::Error) -> anyhow::Error {
-    if error.kind() == std::io::ErrorKind::Interrupted {
-        anyhow::anyhow!("{what} cancelled: {error}")
-    } else {
-        anyhow::Error::new(error).context(format!("{what} needs a terminal"))
-    }
+    let problem = match error.kind() {
+        std::io::ErrorKind::Interrupted => "was cancelled",
+        _ => "needs a terminal",
+    };
+    anyhow::Error::new(error).context(format!("{what} {problem}"))
+}
+
+/// Whether `error` is the user cancelling a prompt, from [`prompt_error`].
+pub(crate) fn is_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
 }
 
 /// Handles cloud provider API key management.
@@ -274,15 +281,18 @@ mod tests {
         }
     }
 
-    /// `app::run` ends quietly with exit 0 on an error that says "cancelled" or
-    /// "interrupted".
+    /// A cancelled prompt ends quietly with exit 0, so nothing else may count
+    /// as one, whatever its message says.
     #[test]
     fn only_a_prompt_the_user_cancelled_counts_as_cancelled() {
         use std::io::ErrorKind;
-        let error = |kind: ErrorKind| prompt_error("Confirmation", kind.into()).to_string();
-        assert!(error(ErrorKind::Interrupted).contains("cancelled"));
+        let error = |kind: ErrorKind| prompt_error("Confirmation", kind.into());
+        assert!(is_cancelled(&error(ErrorKind::Interrupted)));
+        assert!(!is_cancelled(&error(ErrorKind::NotConnected)));
+        let unknown = provider_by_id("cancelled", &[]).unwrap_err();
+        assert!(!is_cancelled(&unknown), "{unknown}");
         assert_eq!(
-            error(ErrorKind::NotConnected),
+            error(ErrorKind::NotConnected).to_string(),
             "Confirmation needs a terminal"
         );
     }

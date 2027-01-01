@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ostt auth login` and `ostt auth logout` fail with an error when there is no terminal to ask in, instead of doing nothing and reporting success.
 - `ostt replace` keeps rules that were added to `ostt.toml` while it was open.
 - `ostt auth logout` keeps a model of another provider that was selected while it waited for confirmation.
+- `ostt auth` no longer hides an error, and reports success, because its message contains the word "cancelled".
 
 ## 0.0.40 - 2026-12-08
 
