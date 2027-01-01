@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changes to keywords, the selected model and API keys made by several `ostt` processes at the same time are all kept.
 - `ostt keyword add` and `remove` ignore spaces around a word, as the saved list does, so they no longer add a duplicate or fail to find it.
 - Adding or removing a keyword keeps the comments and layout of the `keywords` list in `ostt.toml`.
+- Empty or relative `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` are ignored, as the XDG specification says, instead of putting OSTT's files in the current folder.
 
 ## 0.0.40 - 2026-12-08
 

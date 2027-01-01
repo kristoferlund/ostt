@@ -12,12 +12,20 @@ fn home_dir() -> Option<PathBuf> {
         .or_else(dirs::home_dir)
 }
 
+/// Returns the directory in the XDG variable `name`. The specification has
+/// empty and relative values ignored.
+fn xdg_dir(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
 /// Returns `~/.local/share/ostt` (XDG_DATA_HOME/ostt if set).
 ///
 /// This is where model files, recordings, history, and the daemon socket live.
 pub(crate) fn data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("ostt");
+    if let Some(xdg) = xdg_dir("XDG_DATA_HOME") {
+        return xdg.join("ostt");
     }
     home_dir()
         .unwrap_or_else(|| PathBuf::from("~"))
@@ -205,8 +213,8 @@ pub(crate) fn recordings_dir() -> Result<PathBuf, anyhow::Error> {
 
 /// Returns `~/.config/ostt` (XDG_CONFIG_HOME/ostt if set).
 pub(crate) fn config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("ostt");
+    if let Some(xdg) = xdg_dir("XDG_CONFIG_HOME") {
+        return xdg.join("ostt");
     }
     home_dir()
         .unwrap_or_else(|| PathBuf::from("~"))
@@ -235,17 +243,20 @@ pub(crate) fn config_path() -> Result<PathBuf, std::io::Error> {
 /// - If the home directory cannot be determined
 /// - If the directory cannot be created or made private
 pub(crate) fn log_dir() -> Result<PathBuf, anyhow::Error> {
-    let dir = if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        PathBuf::from(xdg).join("ostt")
-    } else {
-        home_dir()
-            .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
-            .join(".local")
-            .join("state")
-            .join("ostt")
-    };
+    let dir = state_dir()?;
     private_dir(&dir)?;
     Ok(dir)
+}
+
+fn state_dir() -> Result<PathBuf, anyhow::Error> {
+    if let Some(xdg) = xdg_dir("XDG_STATE_HOME") {
+        return Ok(xdg.join("ostt"));
+    }
+    Ok(home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?
+        .join(".local")
+        .join("state")
+        .join("ostt"))
 }
 
 /// Returns the per-user runtime directory for transient files.
@@ -340,6 +351,42 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         private_dir(&dir).unwrap();
         assert_eq!(mode(&dir), 0o700);
+    }
+
+    /// Joined as they are, an empty or relative value put the config, API
+    /// keys and history in whatever folder ostt was started from.
+    #[test]
+    fn empty_or_relative_xdg_directories_are_ignored() {
+        let _guard = crate::transcription::local_models::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        let names = ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
+        let previous = names.map(std::env::var_os);
+        std::env::set_var("HOME", home.path());
+        let found = ["", "relative", "/xdg"].map(|value| {
+            for name in &names[1..] {
+                std::env::set_var(name, value);
+            }
+            (data_dir(), config_dir(), state_dir().unwrap())
+        });
+        for (name, value) in names.iter().zip(previous) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        let default = (
+            home.path().join(".local/share/ostt"),
+            home.path().join(".config/ostt"),
+            home.path().join(".local/state/ostt"),
+        );
+        let set = PathBuf::from("/xdg/ostt");
+        assert_eq!(
+            found,
+            [default.clone(), default, (set.clone(), set.clone(), set)]
+        );
     }
 
     #[test]
