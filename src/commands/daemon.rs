@@ -350,7 +350,6 @@ fn linux_systemd_content(exe: &std::path::Path) -> String {
     format!(
         "[Unit]\n\
          Description=OSTT local transcription model daemon\n\
-         After=default.target\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -377,5 +376,11 @@ mod tests {
         assert!(plist.contains("<string>/opt/my tools/ostt &amp; co/ostt</string>"));
         let unit = linux_systemd_content(exe);
         assert!(unit.contains("ExecStart=\"/opt/my tools/ostt & co/ostt\" daemon run"));
+        assert!(
+            !unit
+                .lines()
+                .any(|line| line.starts_with("After=") && line.contains("default.target")),
+            "a default.target service ordered after ostt-daemon would form a cycle, and systemd drops a service to break it"
+        );
     }
 }

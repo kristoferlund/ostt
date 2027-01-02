@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, the daemon's systemd user service is no longer ordered after `default.target`, the target that starts it. If another service in that target was ordered after `ostt-daemon`, this made a cycle and systemd could skip one of them at login. If you installed the service before, run `ostt daemon install` again.
+
 ## 0.0.40 - 2026-12-08
 
 ### Added
